@@ -18,6 +18,7 @@ import os
 #include "builtins.zxx"
 #include "strings.zxx"
 #include "bashext.zxx"
+#include "update.zxx"
 #include "edit.zxx"
 #include "complete.zxx"
 #include "bind.zxx"
@@ -113,6 +114,7 @@ fn repl() {
     load_history()
     load_fish_config()
     greeting()
+    update_check_startup()
     while not FLAGS.exit {
         reap_jobs()
         run_pending_traps()

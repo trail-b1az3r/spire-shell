@@ -1466,6 +1466,7 @@ const BUILTINS = {
     "command": builtin_command,
     "builtin": builtin_builtin,
     "eval": builtin_eval,
+    "spire-update": builtin_spire_update,
     "isatty": builtin_isatty,
     "fish_is_root_user": builtin_is_root,
     "let": builtin_let,

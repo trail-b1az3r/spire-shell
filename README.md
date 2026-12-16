@@ -12,10 +12,10 @@ shell as a Zsharpend program, run by Whetstone with the `os` script extender
 ## Running it
 
 You need Whetstone with the `os` extender, from the Zsharpend repository
-(currently on its `claude/spire-in-zsharpend` branch):
+(its `main` branch):
 
 ```sh
-git clone -b claude/spire-in-zsharpend https://github.com/trail-b1az3r/z-nd
+git clone https://github.com/trail-b1az3r/z-nd
 cargo install --path z-nd/crates/whetstone      # or just: cargo build --release -p whetstone
 ```
 
@@ -86,4 +86,16 @@ After system installation, update the system build using:
 
 ```sh
 sudo spire-upgrade
+```
+
+### Updates
+
+Spire looks for a new version once a day, in the background, and tells you
+at startup when one is out. `spire-update` installs it (it runs
+`sudo spire-upgrade`), and `spire-update --check` only looks.
+
+```fish
+set -U spire_auto_update notify   # say when an update is out (default)
+set -U spire_auto_update ask      # offer to install it at startup
+set -U spire_auto_update off      # never check
 ```

@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: trail-b1az3r/z-nd
-          ref: claude/spire-in-zsharpend
+          ref: main
           path: z-nd
       - name: Build Whetstone
         run: cargo build --release -p whetstone

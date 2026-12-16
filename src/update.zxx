@@ -1,0 +1,178 @@
+// Auto updater.
+//
+// Once a day, an interactive Spire looks up the newest version on the
+// z#nd branch in the background (curl or wget, at most 8 seconds, never
+// slowing the prompt). When a newer one is out, the next start says so,
+// or asks to install it.
+//
+//   set -U spire_auto_update notify   say that an update is out (default)
+//   set -U spire_auto_update ask      offer to install it right away
+//   set -U spire_auto_update off      never check
+//
+// SPIRE_AUTO_UPDATE in the environment does the same. `spire-update`
+// installs the newest version now, `spire-update --check` only looks.
+
+let UPDATE_URL = "https://raw.githubusercontent.com/trail-b1az3r/spire-shell/z%23nd/VERSION"
+let UPDATE_EVERY_S = 86400
+
+fn update_cache_dir() {
+    let x = os.getenv("XDG_CACHE_HOME")
+    return (x != null and x != "" ? x : os.home() + "/.cache") + "/spire"
+}
+
+fn read_trimmed(path) {
+    let s = os.stat(path)
+    if s == null or not s.file {
+        return null
+    }
+    let t = os.read_file(path).trim()
+    return t == "" ? null : t
+}
+
+// the version that `spire-upgrade` last installed
+fn installed_version() {
+    let f = os.getenv("SPIRE_VERSION_FILE")
+    return read_trimmed(f != null and f != "" ? f : "/usr/local/lib/spire-shell/VERSION")
+}
+
+fn version_parts(v) {
+    var out = []
+    for p in v.split(".") {
+        var n = 0
+        for c in p.chars() {
+            if c >= "0" and c <= "9" {
+                n = n * 10 + int(c)
+            } else {
+                break
+            }
+        }
+        out.push(n)
+    }
+    return out
+}
+
+// true when version a is newer than version b
+fn version_newer(a, b) {
+    let x = version_parts(a)
+    let y = version_parts(b)
+    var i = 0
+    while i < len(x) or i < len(y) {
+        let p = i < len(x) ? x[i] : 0
+        let q = i < len(y) ? y[i] : 0
+        if p != q {
+            return p > q
+        }
+        i += 1
+    }
+    return false
+}
+
+fn auto_update_mode() {
+    var m = os.getenv("SPIRE_AUTO_UPDATE")
+    let v = var_lookup("spire_auto_update")
+    if v != null and len(v) > 0 {
+        m = v[0]
+    }
+    if m == null or m == "" {
+        return "notify"
+    }
+    m = m.lower()
+    if m == "0" or m == "no" or m == "false" or m == "never" or m == "disable" or m == "disabled" {
+        return "off"
+    }
+    if m == "yes" or m == "prompt" or m == "install" {
+        return "ask"
+    }
+    return m
+}
+
+// the fetch script: writes the newest version to $dir/latest
+let UPDATE_FETCH = "d=\"$1\"; u=\"$2\"; mkdir -p \"$d\" 2>/dev/null || exit 0; date +%s > \"$d/checked\"; " +
+    "v=$( (curl -fsSL --max-time 8 \"$u\" || wget -qO- -T 8 \"$u\") 2>/dev/null | head -n 1 | tr -cd '0-9.'); " +
+    "[ -n \"$v\" ] && printf '%s\\n' \"$v\" > \"$d/latest\""
+
+fn update_fetch(wait) {
+    let script = wait ? UPDATE_FETCH : "(" + UPDATE_FETCH + ") </dev/null >/dev/null 2>&1 &"
+    os.run([["sh", "-c", script, "spire-update", update_cache_dir(), UPDATE_URL]], {stdin: "/dev/null", stdout: "/dev/null", stderr: "/dev/null"})
+}
+
+fn update_due() {
+    let c = read_trimmed(update_cache_dir() + "/checked")
+    if c == null {
+        return true
+    }
+    let now = os.time_ms() / 1000
+    return now - parse_int(c) >= UPDATE_EVERY_S
+}
+
+// run at interactive start, after the greeting
+fn update_check_startup() {
+    let mode = auto_update_mode()
+    if mode == "off" {
+        return
+    }
+    let cur = installed_version()
+    if cur == null {
+        return
+    }
+    let latest = read_trimmed(update_cache_dir() + "/latest")
+    if latest != null and version_newer(latest, cur) {
+        if mode == "ask" {
+            os.write("\e[93mSpire ${latest} is out (you have ${cur}).\e[0m Update now? [y/N] ")
+            let ans = os.read_line()
+            if ans != null and ans.trim().lower().starts_with("y") {
+                run_update()
+            }
+        } else {
+            outl("\e[93mSpire ${latest} is out (you have ${cur}).\e[0m Run spire-update to install it.")
+        }
+    }
+    if update_due() {
+        update_fetch(false)
+    }
+}
+
+fn run_update() {
+    if os.which("spire-upgrade") == null {
+        err("spire-update: spire-upgrade isn't installed; run sudo ./build-spire.sh --install from a spire-shell checkout")
+        return 127
+    }
+    let argv = os.is_root() ? ["spire-upgrade"] : ["sudo", "spire-upgrade"]
+    let st = run_external([argv], [])
+    if st == 0 {
+        outl("Restart Spire (exec spire) to use the new version.")
+    }
+    return st
+}
+
+// spire-update [--check]
+fn builtin_spire_update(argv) {
+    let check = len(argv) > 1 and (argv[1] == "--check" or argv[1] == "-c")
+    if len(argv) > 1 and (argv[1] == "-h" or argv[1] == "--help") {
+        outl("Usage: spire-update [--check]")
+        outl("  Installs the newest Spire from the z#nd branch (asks for sudo).")
+        outl("  --check   only look for a newer version")
+        outl("Automatic checks: set -U spire_auto_update notify|ask|off")
+        return 0
+    }
+    if not check {
+        return run_update()
+    }
+    update_fetch(true)
+    let latest = read_trimmed(update_cache_dir() + "/latest")
+    let cur = installed_version()
+    if latest == null {
+        err("spire-update: couldn't reach GitHub to look for a new version")
+        return 1
+    }
+    if cur == null {
+        outl("The newest Spire is ${latest}. This copy isn't installed with spire-upgrade.")
+        return 0
+    }
+    if version_newer(latest, cur) {
+        outl("Spire ${latest} is out (you have ${cur}). Run spire-update to install it.")
+        return 0
+    }
+    outl("Spire ${cur} is up to date.")
+    return 0
+}
