@@ -681,6 +681,12 @@ fn read_line_interactive(left, right, animate) {
         } elif not k.starts_with("\e") {
             insert(st, k)
         }
+        // keys already waiting (a held key, a fast typist, a slow
+        // terminal) are handled before the next repaint, so the screen
+        // never falls behind and replays them after the key is let go
+        if len(KEYQ) == 0 and os.key_waiting(0) {
+            continue
+        }
         redraw(st)
     }
 }
