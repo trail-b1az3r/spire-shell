@@ -17,7 +17,7 @@ fn arith_tokens(src) {
         }
         if "0" <= c and c <= "9" {
             var j = i
-            while j < len(cs) and is_name_char(cs[j]) {
+            while j < len(cs) and (is_name_char(cs[j]) or (cs[j] == "#" and j + 1 < len(cs) and is_name_char(cs[j + 1])) or cs[j] == "@") {
                 j += 1
             }
             toks.push({t: "num", v: join(cs[i:j], "")})
@@ -56,6 +56,23 @@ fn parse_int(s) {
         t = t[1:]
     }
     var v = 0
+    let hash = t.index_of("#")
+    if hash > 0 {
+        // base#digits, bases 2 to 64
+        let base = int(t[:hash])
+        let digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ@_"
+        for c in t[hash + 1:].chars() {
+            var d = digits.index_of(c)
+            if base <= 36 and d >= 36 and d < 62 {
+                d -= 26
+            }
+            if d < 0 or d >= base {
+                throw "value too great for base: ${t}"
+            }
+            v = v * base + d
+        }
+        return neg ? -v : v
+    }
     if t.starts_with("0x") or t.starts_with("0X") {
         v = hex_val(t[2:])
     } elif len(t) > 1 and t.starts_with("0") {

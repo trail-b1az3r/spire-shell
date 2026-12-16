@@ -434,6 +434,28 @@ fn parse_for() {
     }
     let name = tok().v
     advance()
+    if name.starts_with("((") and name.ends_with("))") {
+        // for ((init; cond; step)) do ... done
+        let parts = name[2:-2].split(";")
+        if len(parts) != 3 {
+            return fail("expected 'for ((init; condition; step))'")
+        }
+        skip_seps()
+        var closer = "done"
+        if is_w("do") {
+            advance()
+        } elif is_w("{") {
+            advance()
+            closer = "}"
+        } else {
+            return fail("expected 'do' after 'for ((...))'")
+        }
+        let body = parse_list([closer])
+        if body == null or not expect_w(closer) {
+            return null
+        }
+        return with_redirs({k: "arith_for", init: parts[0], cond: parts[1], step: parts[2], body: body})
+    }
     var items = []
     if is_w("in") {
         advance()
@@ -603,6 +625,7 @@ fn parse_case() {
         }
         advance()
         var body = []
+        var after = ";;"
         loop {
             skip_nl()
             if tok().t == "eof" {
@@ -614,8 +637,19 @@ fn parse_case() {
             }
             if is_op(";") {
                 advance()
+                if is_op("&") {
+                    // ;& falls through into the next arm
+                    advance()
+                    after = ";&"
+                    break
+                }
                 if is_op(";") {
                     advance()
+                    if is_op("&") {
+                        // ;;& goes on testing the next arms
+                        advance()
+                        after = ";;&"
+                    }
                     break
                 }
                 continue
@@ -626,7 +660,7 @@ fn parse_case() {
             }
             body.push(st)
         }
-        arms.push({pats: pats, body: {k: "seq", body: body}})
+        arms.push({pats: pats, body: {k: "seq", body: body}, after: after})
     }
     return with_redirs({k: "switch", subject: subject, arms: arms})
 }

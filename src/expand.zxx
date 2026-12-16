@@ -52,22 +52,7 @@ fn brace_expand(w) {
                     }
                     alts.push(join(cs[start:j], ""))
                 } elif body.index_of("..") > 0 {
-                    let parts = body.split("..")
-                    try {
-                        let a = int(parts[0])
-                        let b = int(parts[1])
-                        let step = a <= b ? 1 : -1
-                        var x = a
-                        loop {
-                            alts.push(str(x))
-                            if x == b {
-                                break
-                            }
-                            x += step
-                        }
-                    } catch e {
-                        alts = []
-                    }
+                    alts = brace_seq(body.split(".."))
                 }
                 if len(alts) > 0 {
                     var out = []
@@ -83,6 +68,178 @@ fn brace_expand(w) {
         i += 1
     }
     return [w]
+}
+
+var BASH_SPLIT = false     // bash word splitting of unquoted expansions (bash scripts)
+
+// bash field splitting on $IFS: whitespace runs separate, other IFS
+// characters each end a field
+fn ifs_split(vals) {
+    let ifs_v = var_lookup("IFS")
+    let ifs = ifs_v == null ? " \t\n" : join(ifs_v, "")
+    if ifs == "" {
+        return [v for v in vals if v != ""]
+    }
+    var out = []
+    for v in vals {
+        var cur = ""
+        var has = false
+        for c in v.chars() {
+            if ifs.index_of(c) >= 0 {
+                if c == " " or c == "\t" or c == "\n" {
+                    if has {
+                        out.push(cur)
+                        cur = ""
+                        has = false
+                    }
+                } else {
+                    out.push(cur)
+                    cur = ""
+                    has = false
+                }
+            } else {
+                cur = cur + c
+                has = true
+            }
+        }
+        if has {
+            out.push(cur)
+        }
+    }
+    return out
+}
+
+// {1..9..2}, {a..e}, {05..10}: a sequence, or [] when it isn't one
+fn brace_seq(parts) {
+    if len(parts) < 2 or len(parts) > 3 {
+        return []
+    }
+    var out = []
+    try {
+        var step = len(parts) == 3 ? abs(int(parts[2])) : 1
+        if step == 0 {
+            step = 1
+        }
+        if len(parts[0]) == 1 and len(parts[1]) == 1 and not ("0" <= parts[0] and parts[0] <= "9") {
+            // letters
+            let a = os.ord(parts[0])
+            let b = os.ord(parts[1])
+            var x = a
+            loop {
+                out.push(os.chr(x))
+                if (a <= b and x + step > b) or (a > b and x - step < b) {
+                    break
+                }
+                x = a <= b ? x + step : x - step
+            }
+            return out
+        }
+        let a = int(parts[0])
+        let b = int(parts[1])
+        // zero padding: {01..10}
+        let pad = (parts[0].starts_with("0") and len(parts[0]) > 1) or (parts[1].starts_with("0") and len(parts[1]) > 1) ? max(len(parts[0]), len(parts[1])) : 0
+        var x = a
+        loop {
+            var t = str(abs(x))
+            while len(t) < pad - (x < 0 ? 1 : 0) {
+                t = "0" + t
+            }
+            out.push((x < 0 ? "-" : "") + t)
+            if (a <= b and x + step > b) or (a > b and x - step < b) {
+                break
+            }
+            x = a <= b ? x + step : x - step
+        }
+    } catch e {
+        return []
+    }
+    return out
+}
+
+// the index of the "}" closing the "${" whose body starts at k
+fn close_brace(cs, k) {
+    var depth = 1
+    var q = ""
+    while k < len(cs) {
+        let c = cs[k]
+        if c == "\\" {
+            k += 2
+            continue
+        }
+        if q != "" {
+            if c == q {
+                q = ""
+            }
+        } elif c == "'" or c == "\"" {
+            q = c
+        } elif c == "{" and k > 0 and cs[k - 1] == "$" {
+            depth += 1
+        } elif c == "}" {
+            depth -= 1
+            if depth == 0 {
+                return k
+            }
+        }
+        k += 1
+    }
+    return k
+}
+
+// $'...' (bash ANSI-C quoting): the text between the quotes, decoded; {text, next}
+fn ansi_c(cs, i) {
+    var t = ""
+    var j = i
+    while j < len(cs) and cs[j] != "'" {
+        let c = cs[j]
+        if c == "\\" and j + 1 < len(cs) {
+            let e = cs[j + 1]
+            j += 2
+            if e == "n" {
+                t = t + "\n"
+            } elif e == "t" {
+                t = t + "\t"
+            } elif e == "r" {
+                t = t + "\r"
+            } elif e == "e" or e == "E" {
+                t = t + "\e"
+            } elif e == "a" {
+                t = t + os.chr(7)
+            } elif e == "b" {
+                t = t + os.chr(8)
+            } elif e == "f" {
+                t = t + os.chr(12)
+            } elif e == "v" {
+                t = t + os.chr(11)
+            } elif e == "0" or e == "x" {
+                var h = ""
+                let digits = e == "x" ? "0123456789abcdefABCDEF" : "01234567"
+                while j < len(cs) and len(h) < (e == "x" ? 2 : 3) and cs[j] in digits {
+                    h = h + cs[j]
+                    j += 1
+                }
+                if h != "" {
+                    t = t + os.chr(e == "x" ? hex_val(h) : octal_val(h))
+                }
+            } elif e == "c" and j < len(cs) {
+                t = t + os.chr(os.ord(cs[j].upper()) % 32)
+                j += 1
+            } else {
+                t = t + e
+            }
+            continue
+        }
+        t = t + c
+        j += 1
+    }
+    return {text: t, next: j + 1}
+}
+
+fn octal_val(h) {
+    var v = 0
+    for c in h.chars() {
+        v = v * 8 + os.ord(c) - 48
+    }
+    return v
 }
 
 // value(s) of $name, then fish [index] if present; returns {vals, next}
@@ -176,6 +333,33 @@ fn read_var(cs, i) {
 
 // ${...}
 fn brace_var(inner) {
+    if inner.starts_with("!") and (inner.ends_with("[@]") or inner.ends_with("[*]")) {
+        // ${!arr[@]}: an array's indices, or an associative array's keys
+        let name = inner[1:-3]
+        let v = var_lookup(name) ?? []
+        if is_assoc(name) {
+            return assoc_part(v, 0)
+        }
+        return [str(i) for i in 0..len(v)]
+    }
+    if inner.starts_with("!") and (inner.ends_with("*") or inner.ends_with("@")) and len(inner) > 2 {
+        // ${!prefix*}: names of variables starting with prefix
+        let pre = inner[1:-1]
+        var names = []
+        for k in keys(GLOBALS) {
+            if k.starts_with(pre) {
+                names.push(k)
+            }
+        }
+        for sc in SCOPES {
+            for k in keys(sc) {
+                if k.starts_with(pre) and not (k in names) and k != "argv" {
+                    names.push(k)
+                }
+            }
+        }
+        return names.sort()
+    }
     if inner.starts_with("!") and len(inner) > 1 {
         // ${!name}: the variable named by $name
         let target = var_get1(inner[1:])
@@ -188,10 +372,11 @@ fn brace_var(inner) {
             // ${#arr[@]} counts elements, ${#arr[i]} measures one
             let idx = rest[br + 1:rest.index_of("]")]
             let v = var_lookup(rest[:br]) ?? []
+            let assoc = is_assoc(rest[:br])
             if idx == "@" or idx == "*" {
-                return [str(len(v))]
+                return [str(assoc ? len(v) / 2 : len(v))]
             }
-            let el = bash_index(v, idx)
+            let el = assoc ? assoc_get(v, join(expand_word(idx, true), " ")) : bash_index(v, idx)
             return [str(len(el ?? ""))]
         }
         let v = var_lookup(rest) ?? []
@@ -212,10 +397,62 @@ fn brace_var(inner) {
         let close = op.index_of("]")
         let idx = op[1:close]
         op = op[close + 1:]
+        let assoc = is_assoc(name)
         if not (idx == "@" or idx == "*") {
-            let el = bash_index(v, idx)
+            let el = assoc ? assoc_get(v, join(expand_word(idx, true), " ")) : bash_index(v, idx)
             v = el == null ? [] : [el]
+        } else {
+            if assoc {
+                v = assoc_part(v, 1)
+            }
+            if op.starts_with(":") and not (op.starts_with(":-") or op.starts_with(":=") or op.starts_with(":+") or op.starts_with(":?")) {
+                // ${arr[@]:offset:length}: a slice of the elements
+                let parts = op[1:].split(":")
+                let n = len(v)
+                var off = arith_eval(parts[0])
+                if off < 0 {
+                    off = max(0, n + off)
+                }
+                off = min(off, n)
+                var l = n - off
+                if len(parts) > 1 {
+                    l = arith_eval(parts[1])
+                    if l < 0 {
+                        l = max(0, n - off + l)
+                    }
+                }
+                return v[off:min(n, off + l)]
+            }
         }
+    } elif is_assoc(name) and op == "" {
+        // $map alone is the element with key 0
+        let el = assoc_get(v, "0")
+        return el == null ? [] : [el]
+    }
+    if op.starts_with("@") and len(op) == 2 {
+        let t = op[1]
+        if t == "Q" {
+            return [shell_quote(x) for x in v]
+        }
+        if t == "a" {
+            var f = ""
+            for a in ["a", "A", "i", "l", "n", "r", "u", "x"] {
+                if (a == "x" and name in EXPORTED) or (a != "x" and attr(name, a)) {
+                    f = f + a
+                }
+            }
+            return [f]
+        }
+        if t == "A" {
+            return ["declare -- ${name}=" + decl_quote(join(v, " "))]
+        }
+        if t == "E" {
+            return [ansi_c((x + "'").chars(), 0).text for x in v]
+        }
+        if t == "K" or t == "k" {
+            return [shell_quote(x) for x in v]
+        }
+        return [t == "U" ? x.upper() : t == "L" ? x.lower() : t == "u" ? (len(x) > 0 ? x[0].upper() + x[1:] : x) : x for x in v]
     }
     if op.starts_with(":-") or op.starts_with(":=") or op.starts_with(":+") or op.starts_with(":?") or
        (op != "" and op[0] in ["-", "=", "+", "?"]) {
@@ -306,12 +543,38 @@ fn scan_parens(cs, i) {
 
 // Expands one raw word to zero or more arguments.
 fn expand_word(raw, noglob = false) {
-    var out = []
-    for w in brace_expand(raw) {
-        for x in expand_simple(w, noglob) {
-            out.push(x)
-        }
+    // patterns and other no-glob contexts never field-split either
+    let split = BASH_SPLIT
+    if noglob {
+        BASH_SPLIT = false
     }
+    var out = []
+    try {
+        for w in brace_expand(raw) {
+            for x in expand_simple(w, noglob) {
+                out.push(x)
+            }
+        }
+    } catch e {
+        BASH_SPLIT = split
+        throw e
+    }
+    BASH_SPLIT = split
+    return out
+}
+
+// one word's text, never field-split (assignments, redirection targets)
+fn expand_text(raw) {
+    let split = BASH_SPLIT
+    BASH_SPLIT = false
+    var out = ""
+    try {
+        out = join(expand_word(raw), " ")
+    } catch e {
+        BASH_SPLIT = split
+        throw e
+    }
+    BASH_SPLIT = split
     return out
 }
 
@@ -397,11 +660,17 @@ fn expand_simple(raw, noglob = false) {
                         continue
                     }
                     if cs[j + 1] == "{" {
-                        var k = j + 2
-                        while k < n and cs[k] != "}" {
-                            k += 1
+                        let k = close_brace(cs, j + 2)
+                        let inner = join(cs[j + 2:k], "")
+                        let vals = brace_var(inner)
+                        if (inner.index_of("[@]") > 0 or inner == "@" or inner.starts_with("@:")) and len(vals) > 0 {
+                            // "${arr[@]}": each element stays a separate word
+                            add(t, true)
+                            t = ""
+                            add_list(vals)
+                        } else {
+                            t = t + join(vals, " ")
                         }
-                        t = t + join(brace_var(join(cs[j + 2:k], "")), " ")
                         j = k + 1
                         continue
                     }
@@ -445,16 +714,21 @@ fn expand_simple(raw, noglob = false) {
             if cs[i + 1] == "(" {
                 let p = scan_parens(cs, i + 1)
                 let text = capture_cmd(p.text)
-                add_list(text == "" ? [] : text.split("\n"))
+                add_list(BASH_SPLIT ? ifs_split([text]) : (text == "" ? [] : text.split("\n")))
                 i = p.next
                 continue
             }
+            if cs[i + 1] == "'" {
+                let a = ansi_c(cs, i + 2)
+                add(a.text, true)
+                any = true
+                i = a.next
+                continue
+            }
             if cs[i + 1] == "{" {
-                var k = i + 2
-                while k < n and cs[k] != "}" {
-                    k += 1
-                }
-                add_list(brace_var(join(cs[i + 2:k], "")))
+                let k = close_brace(cs, i + 2)
+                let vals = brace_var(join(cs[i + 2:k], ""))
+                add_list(BASH_SPLIT ? ifs_split(vals) : vals)
                 i = k + 1
                 continue
             }
@@ -464,7 +738,7 @@ fn expand_simple(raw, noglob = false) {
                     add(join(r.vals, " "), true)
                     any = true
                 } else {
-                    add_list(r.vals)
+                    add_list(BASH_SPLIT ? ifs_split(r.vals) : r.vals)
                 }
                 i = r.next
                 continue
@@ -474,6 +748,15 @@ fn expand_simple(raw, noglob = false) {
             // <(cmd) / >(cmd): the command's output (or input) as a file name
             let p = scan_parens(cs, i + 1)
             add(process_substitution(p.text, c == "<"), true)
+            any = true
+            i = p.next
+            continue
+        }
+        if c == "(" and i > 0 and cs[i - 1] in ["@", "?", "*", "+", "!"] and SHOPTS.extglob {
+            // an extglob group: @(a|b) stays pattern text
+            let p = scan_parens(cs, i)
+            add("(" + p.text + ")", false)
+            globbing = true
             any = true
             i = p.next
             continue

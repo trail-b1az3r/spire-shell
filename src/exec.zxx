@@ -246,18 +246,45 @@ fn run_node(n) {
     if k == "subshell" {
         return set_status(run_subshell(n.body))
     }
+    if k == "arith_for" {
+        return run_arith_for(n)
+    }
     if k == "switch" {
-        let subject = join(expand_word(n.subject), " ")
+        let subject = expand_text(n.subject)
+        var st = 0
+        var falling = false
+        var hit = false
         for arm in n.arms {
-            for p in arm.pats {
-                for pat in expand_pattern(p) {
-                    if os.fnmatch(pat, subject) {
-                        return run_node(arm.body)
+            var m = falling
+            if not m {
+                for p in arm.pats {
+                    for pat in expand_pattern(p) {
+                        if os.fnmatch(SHOPTS.nocasematch ? pat.lower() : pat, SHOPTS.nocasematch ? subject.lower() : subject) {
+                            m = true
+                            break
+                        }
+                    }
+                    if m {
+                        break
                     }
                 }
             }
+            if not m {
+                continue
+            }
+            hit = true
+            st = run_node(arm.body)
+            if stop_flow() {
+                return st
+            }
+            // bash: ;& runs the next arm too, ;;& tests the next patterns
+            let after = arm.after ?? ";;"
+            falling = after == ";&"
+            if after == ";;" {
+                return st
+            }
         }
-        return set_status(0)
+        return set_status(hit ? st : 0)
     }
     err("internal: unknown node ${k}")
     return 1
@@ -321,6 +348,36 @@ fn run_for(n) {
     return set_status(st)
 }
 
+fn run_arith_for(n) {
+    var st = 0
+    try {
+        if n.init.trim() != "" {
+            arith_eval(expand_heredoc(n.init))
+        }
+        loop {
+            if n.cond.trim() != "" and arith_eval(expand_heredoc(n.cond)) == 0 {
+                break
+            }
+            st = run_node(n.body)
+            if FLAGS.brk {
+                FLAGS.brk = false
+                break
+            }
+            FLAGS.cont = false
+            if FLAGS.exit or FLAGS.ret {
+                break
+            }
+            if n.step.trim() != "" {
+                arith_eval(expand_heredoc(n.step))
+            }
+        }
+    } catch e {
+        err("for: ${e}")
+        return set_status(1)
+    }
+    return set_status(st)
+}
+
 // patterns (case / switch / string match) expand without touching files
 fn expand_pattern(w) {
     return expand_word(w, true)
@@ -345,7 +402,7 @@ fn with_redirs_inproc(redirs, body) {
     var quiet = false
     var saved_err = -1
     for r in redirs {
-        let target = r.target == "" ? "" : join(expand_word(r.target), " ")
+        let target = r.target == "" ? "" : expand_text(r.target)
         if r.op == ">" or r.op == "&>" {
             capture_to = target
             append = false
@@ -445,7 +502,7 @@ fn alias_words(words) {
 }
 
 // NAME=value, NAME+=value, NAME=(a b c), NAME+=(d), NAME[i]=value
-fn do_assign(a) {
+fn do_assign(a, scope = "auto") {
     let eq = a.index_of("=")
     var name = a[:eq]
     let raw = a[eq + 1:]
@@ -456,31 +513,89 @@ fn do_assign(a) {
     }
     let br = name.index_of("[")
     if br > 0 {
-        let idx = arith_eval(expand_heredoc(name[br + 1:-1]))
-        name = name[:br]
+        let key = name[br + 1:-1]
+        name = resolve_ref(name[:br])
         var v = var_lookup(name) ?? []
+        let val = assign_value(name, expand_text(raw))
+        if is_assoc(name) {
+            let k = join(expand_word(key, true), " ")
+            let old = assoc_get(v, k) ?? ""
+            var_set(name, assoc_put(v, k, append ? int_join(name, old, val) : val), scope)
+            return
+        }
+        let idx = arith_eval(expand_heredoc(key))
         let i = idx < 0 ? len(v) + idx : idx
         while len(v) <= i {
             v.push("")
         }
-        let val = join(expand_word(raw), " ")
-        v[i] = append ? v[i] + val : val
-        var_set(name, v)
+        v[i] = append ? int_join(name, v[i], val) : val
+        var_set(name, v, scope)
         return
     }
     if raw.starts_with("(") and raw.ends_with(")") {
-        // an array literal: each word expands to elements
-        var items_ = []
+        // an array literal: each word expands to elements; [key]=value
+        // sets one (an associative array's keys, or an index)
+        let assoc = is_assoc(name)
+        var items_ = append ? (var_lookup(name) ?? []) : []
         for t in lex(raw[1:-1]).toks {
-            if t.t == "w" {
-                items_ = items_ + expand_word(t.v)
+            if t.t != "w" {
+                continue
+            }
+            let w = t.v
+            let close = w.index_of("]=")
+            if w.starts_with("[") and close > 0 {
+                let k = join(expand_word(w[1:close], true), " ")
+                let val = assign_value(name, expand_text(w[close + 2:]))
+                if assoc {
+                    items_ = assoc_put(items_, k, val)
+                } else {
+                    let i = arith_eval(k)
+                    while len(items_) <= i {
+                        items_.push("")
+                    }
+                    items_[i] = val
+                }
+                continue
+            }
+            for x in expand_word(w) {
+                items_.push(assign_value(name, x))
             }
         }
-        var_set(name, append ? (var_lookup(name) ?? []) + items_ : items_)
+        var_set(name, items_, scope)
         return
     }
-    let val = join(expand_word(raw), " ")
-    var_set(name, [append ? var_get1(name) + val : val])
+    let val = assign_value(name, expand_text(raw))
+    if is_assoc(name) {
+        var_set(name, assoc_put(var_lookup(name) ?? [], "0", val), scope)
+        return
+    }
+    if append and attr(resolve_ref(name), "i") {
+        var_set(name, [str(arith_eval(var_get1(name) == "" ? "0" : var_get1(name)) + int(val))], scope)
+        return
+    }
+    if append and len(var_lookup(name) ?? []) > 1 {
+        // a+=x on an array appends to its first element, like bash
+        var v = var_lookup(name)
+        v[0] = v[0] + val
+        var_set(name, v, scope)
+        return
+    }
+    var_set(name, [append ? var_get1(name) + val : val], scope)
+}
+
+// a value as `name` stores it: declare -i evaluates it as arithmetic
+fn assign_value(name, val) {
+    if attr(resolve_ref(name), "i") {
+        return str(arith_eval(val == "" ? "0" : val))
+    }
+    return val
+}
+
+fn int_join(name, old, val) {
+    if attr(resolve_ref(name), "i") {
+        return str(int(old == "" ? "0" : old) + int(val))
+    }
+    return old + val
 }
 
 fn run_cmd(n) {
@@ -495,6 +610,12 @@ fn run_cmd(n) {
             return with_redirs_inproc(n.redirs, || sub_status)
         }
         return sub_status
+    }
+    if n.words[0] in DECL_CMDS and not (n.words[0] in FUNCS) {
+        for a in n.assigns {
+            do_assign(a)
+        }
+        return with_redirs_inproc(n.redirs, || run_declare(n.words))
     }
     var argv = []
     let raw_words = n.words[0] == "bind" and not ("bind" in FUNCS)
@@ -615,7 +736,7 @@ fn not_found(name) {
 fn run_external(stages, redirs, err_to_pipe = false) {
     var opts = {}
     for r in redirs {
-        let target = r.target == "" ? "" : join(expand_word(r.target), " ")
+        let target = r.target == "" ? "" : expand_text(r.target)
         if r.op == ">" {
             opts.stdout = target
         } elif r.op == ">>" {
@@ -808,7 +929,7 @@ fn run_select(n) {
         let ps3 = var_lookup("PS3")
         os.ewrite(ps3 == null ? "#? " : join(ps3, " "))
         raw_mode(false)
-        let line = cur_input() != null ? null : os.read_line()
+        let line = cur_input() != null ? take_input_line("\n") : os.read_line()
         if line == null {
             break
         }
@@ -884,7 +1005,9 @@ fn call_function(f, argv) {
         i += 1
     }
     SCOPES.push(scope)
+    ATTR_SAVES.push([])
     let st = run_node(f.body)
+    restore_attrs()
     SCOPES.pop()
     CALL_DEPTH -= 1
     if FLAGS.ret {

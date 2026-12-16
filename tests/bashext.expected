@@ -1,0 +1,33 @@
+red 3
+key apple=red
+key lime=green
+key plum=purple
+2
+two three 4 0 1 2 3
+0 1 2 
+first
+second
+m1
+m2
+1 4 7 a c e 08 09 10
+8
+SHOUT
+9
+13
+10 255 16
+HELLO Hello Hello ell
+0000000 t a b \t h e r e \n
+extglob
+l2 3
+b
+[a]
+[b]
+[c]
+1+2
+z
+builtin
+keyword
+5
+declare -A m=([apple]="red" )
+fallback hello
+007

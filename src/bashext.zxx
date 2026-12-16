@@ -1,0 +1,908 @@
+// bashext.zxx - bash's declaration commands (declare, typeset, local,
+// readonly), let, mapfile/readarray, shopt and caller, and fish's argparse
+// and path.
+
+const DECL_CMDS = ["declare", "typeset", "local", "readonly"]
+var ATTR_SAVES = []     // per function call: [name, attrs before] to restore
+var SHOPTS = {extglob: true, nullglob: false, dotglob: false, globstar: true, nocasematch: false, expand_aliases: true}
+
+// declare/typeset/local/readonly, with assignment words as written
+fn run_declare(words) {
+    let cmd = words[0]
+    var flags = {}
+    var unflags = {}
+    var names = []      // [name, assignment word or null]
+    var i = 1
+    var opts_done = false
+    while i < len(words) {
+        let w = words[i]
+        i += 1
+        if not opts_done and (w.starts_with("-") or w.starts_with("+")) and len(w) > 1 and w.index_of("=") < 0 {
+            if w == "--" {
+                opts_done = true
+                continue
+            }
+            for c in w[1:].chars() {
+                if w[0] == "-" {
+                    flags[c] = true
+                } else {
+                    unflags[c] = true
+                }
+            }
+            continue
+        }
+        opts_done = true
+        if is_assignment(w) {
+            var n = w[:w.index_of("=")]
+            if n.ends_with("+") {
+                n = n[:-1]
+            }
+            let br = n.index_of("[")
+            names.push([br > 0 ? n[:br] : n, w])
+        } else {
+            for x in expand_word(w) {
+                names.push([x, null])
+            }
+        }
+    }
+    if cmd == "readonly" {
+        flags.r = true
+    }
+    if flags.f ?? false or flags.F ?? false {
+        // functions
+        if len(names) == 0 {
+            for n in keys(FUNCS).sort() {
+                outl((flags.F ?? false) ? "declare -f " + n : n + " () { ... }")
+            }
+            return 0
+        }
+        var st = 0
+        for p in names {
+            if p[0] in FUNCS {
+                outl((flags.F ?? false) ? p[0] : p[0] + " () { ... }")
+            } else {
+                st = 1
+            }
+        }
+        return st
+    }
+    if len(names) == 0 or (flags.p ?? false) {
+        return print_declare(names, flags)
+    }
+    let in_func = len(SCOPES) > 0
+    let scope = cmd == "local" or (in_func and cmd != "readonly" and not (flags.g ?? false)) ? "local" : (flags.g ?? false ? "global" : "auto")
+    if cmd == "local" and not in_func {
+        err("local: can only be used in a function")
+        return 1
+    }
+    var st = 0
+    for p in names {
+        let name = p[0]
+        if scope == "local" {
+            remember_attrs(name)
+            if not (name in SCOPES[-1]) {
+                SCOPES[-1][name] = (flags.a ?? false) or (flags.A ?? false) ? [] : (p[1] == null ? [] : [""])
+            }
+        }
+        for a in ["i", "l", "u", "x", "A", "a"] {
+            if flags[a] ?? false {
+                set_attr(name, a, true)
+                if a == "l" {
+                    set_attr(name, "u", false)
+                } elif a == "u" {
+                    set_attr(name, "l", false)
+                }
+            }
+            if unflags[a] ?? false {
+                set_attr(name, a, false)
+            }
+        }
+        if flags.n ?? false {
+            // a nameref: the value names the variable it stands for
+            let target = p[1] == null ? "" : join(expand_word(p[1][p[1].index_of("=") + 1:]), "")
+            set_attr(name, "n", target)
+            continue
+        }
+        if unflags.n ?? false {
+            set_attr(name, "n", "")
+        }
+        if p[1] != null {
+            if attr(name, "r") {
+                err("${name}: readonly variable")
+                st = 1
+                continue
+            }
+            do_assign(p[1], scope == "global" ? "global" : (scope == "local" ? "local" : "auto"))
+        } elif scope != "local" and var_lookup(name) == null and ((flags.a ?? false) or (flags.A ?? false)) {
+            var_set(name, [], scope)
+        }
+        if flags.r ?? false {
+            set_attr(name, "r", true)
+        }
+        if flags.x ?? false {
+            var_export(name)
+        } elif (unflags.x ?? false) and name in EXPORTED {
+            remove(EXPORTED, name)
+            os.unsetenv(name)
+        }
+    }
+    return st
+}
+
+fn remember_attrs(name) {
+    if len(ATTR_SAVES) > 0 {
+        ATTR_SAVES[-1].push([name, name in ATTRS ? ATTRS[name] : null])
+        if name in ATTRS {
+            ATTRS[name] = {}
+        }
+    }
+}
+
+// called when a function returns: its local attributes go away
+fn restore_attrs() {
+    if len(ATTR_SAVES) == 0 {
+        return
+    }
+    let saves = ATTR_SAVES.pop()
+    var k = len(saves) - 1
+    while k >= 0 {
+        let s = saves[k]
+        if s[1] == null {
+            if s[0] in ATTRS {
+                remove(ATTRS, s[0])
+            }
+        } else {
+            ATTRS[s[0]] = s[1]
+        }
+        k -= 1
+    }
+}
+
+fn decl_quote(v) {
+    return "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("`", "\\`") + "\""
+}
+
+fn print_declare(names, flags) {
+    var list = [p[0] for p in names]
+    if len(list) == 0 {
+        list = keys(GLOBALS).sort()
+    }
+    var st = 0
+    for name in list {
+        let v = var_lookup(name)
+        if v == null and not (name in ATTRS) {
+            err("declare: ${name}: not found")
+            st = 1
+            continue
+        }
+        var f = ""
+        for a in ["a", "A", "i", "l", "n", "r", "u", "x"] {
+            if (a == "x" and name in EXPORTED) or (a != "x" and attr(name, a) and not (a == "n" and ATTRS[name].n == "")) {
+                f = f + a
+            }
+        }
+        if f == "" and v != null and len(v) > 1 {
+            f = "a"
+        }
+        let opt = f == "" ? "--" : "-" + f
+        if attr(name, "n") and ATTRS[name].n != "" {
+            outl("declare ${opt} ${name}=" + decl_quote(ATTRS[name].n))
+        } elif attr(name, "A") {
+            var parts = []
+            var k = 0
+            while k + 1 < len(v ?? []) {
+                parts.push("[" + v[k] + "]=" + decl_quote(v[k + 1]))
+                k += 2
+            }
+            outl("declare ${opt} ${name}=(" + join(parts, " ") + (len(parts) > 0 ? " " : "") + ")")
+        } elif f.index_of("a") >= 0 {
+            var parts = []
+            var k = 0
+            for x in v ?? [] {
+                parts.push("[${k}]=" + decl_quote(x))
+                k += 1
+            }
+            outl("declare ${opt} ${name}=(" + join(parts, " ") + ")")
+        } elif v == null {
+            outl("declare ${opt} ${name}")
+        } else {
+            outl("declare ${opt} ${name}=" + decl_quote(join(v, " ")))
+        }
+    }
+    return st
+}
+
+// let "x = 1 + 2" ...: arithmetic; status 1 when the last value is 0
+fn builtin_let(argv) {
+    if len(argv) < 2 {
+        err("let: expected an expression")
+        return 2
+    }
+    var v = 0
+    for a in argv[1:] {
+        try {
+            v = arith_eval(a)
+        } catch e {
+            err("let: ${a}: bad expression")
+            return 2
+        }
+    }
+    return v == 0 ? 1 : 0
+}
+
+// mapfile / readarray [-t] [-n count] [-s skip] [-d delim] [-O origin] [name]
+fn builtin_mapfile(argv) {
+    var strip = false
+    var count = 0
+    var skip = 0
+    var delim = "\n"
+    var origin = -1
+    var name = "MAPFILE"
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "-t" {
+            strip = true
+        } elif (a == "-n" or a == "-s" or a == "-d" or a == "-O" or a == "-u" or a == "-C" or a == "-c") and i + 1 < len(argv) {
+            let v = argv[i + 1]
+            if a == "-n" {
+                count = int(v)
+            } elif a == "-s" {
+                skip = int(v)
+            } elif a == "-d" {
+                delim = v == "" ? "\0" : v[0]
+            } elif a == "-O" {
+                origin = int(v)
+            }
+            i += 1
+        } elif not a.starts_with("-") {
+            name = a
+        }
+        i += 1
+    }
+    let text = stdin_text() ?? ""
+    var lines = []
+    var rest = text
+    while rest != "" {
+        let k = rest.index_of(delim)
+        if k < 0 {
+            lines.push(rest)
+            break
+        }
+        lines.push(strip ? rest[:k] : rest[:k + 1])
+        rest = rest[k + 1:]
+    }
+    lines = lines[min(skip, len(lines)):]
+    if count > 0 {
+        lines = lines[:min(count, len(lines))]
+    }
+    if origin >= 0 {
+        var cur = var_lookup(name) ?? []
+        while len(cur) < origin {
+            cur.push("")
+        }
+        lines = cur[:origin] + lines
+    }
+    var_set(name, lines)
+    return 0
+}
+
+fn builtin_shopt(argv) {
+    var mode = ""
+    var quiet = false
+    var names = []
+    for a in argv[1:] {
+        if a == "-s" or a == "-u" or a == "-p" {
+            mode = a
+        } elif a == "-q" {
+            quiet = true
+        } elif a == "-o" {
+            // set -o names: hand them to set
+            continue
+        } else {
+            names.push(a)
+        }
+    }
+    if mode == "-s" or mode == "-u" {
+        for n in names {
+            SHOPTS[n] = mode == "-s"
+        }
+        return 0
+    }
+    if len(names) == 0 {
+        names = keys(SHOPTS).sort()
+    }
+    var st = 0
+    for n in names {
+        let enabled = SHOPTS[n] ?? false
+        if not enabled {
+            st = 1
+        }
+        if not quiet {
+            outl(mode == "-p" ? "shopt " + (enabled ? "-s" : "-u") + " " + n : n + "\t" + (enabled ? "on" : "off"))
+        }
+    }
+    return st
+}
+
+fn builtin_caller(argv) {
+    return CALL_DEPTH > 0 ? 0 : 1
+}
+
+// fish's argparse: sets _flag_x / _flag_long and leaves the rest in $argv
+fn builtin_argparse(argv) {
+    var specs = []
+    var i = 1
+    var min_args = -1
+    var max_args = -1
+    var name = "argparse"
+    var stop_nonopt = false
+    var ignore_unknown = false
+    while i < len(argv) and argv[i] != "--" {
+        let a = argv[i]
+        if (a == "-n" or a == "--name") and i + 1 < len(argv) {
+            name = argv[i + 1]
+            i += 2
+            continue
+        }
+        if a.starts_with("--name=") {
+            name = a[7:]
+        } elif (a == "-N" or a == "--min-args") and i + 1 < len(argv) {
+            min_args = int(argv[i + 1])
+            i += 2
+            continue
+        } elif (a == "-X" or a == "--max-args") and i + 1 < len(argv) {
+            max_args = int(argv[i + 1])
+            i += 2
+            continue
+        } elif a.starts_with("--min-args=") {
+            min_args = int(a[11:])
+        } elif a.starts_with("--max-args=") {
+            max_args = int(a[11:])
+        } elif a == "-s" or a == "--stop-nonopt" {
+            stop_nonopt = true
+        } elif a == "-i" or a == "--ignore-unknown" {
+            ignore_unknown = true
+        } elif a == "-x" or a == "--exclusive" {
+            i += 2
+            continue
+        } else {
+            specs.push(parse_optspec(a))
+        }
+        i += 1
+    }
+    let args = i < len(argv) ? argv[i + 1:] : []
+    for s in specs {
+        for v in [s.short, s.long] {
+            if v != "" {
+                var_erase("_flag_" + v)
+            }
+        }
+    }
+    var rest = []
+    var found = {}
+    var j = 0
+    while j < len(args) {
+        let a = args[j]
+        j += 1
+        if a == "--" {
+            rest = rest + args[j:]
+            break
+        }
+        if not a.starts_with("-") or a == "-" {
+            rest.push(a)
+            if stop_nonopt {
+                rest = rest + args[j:]
+                break
+            }
+            continue
+        }
+        var key = ""
+        var inline = null
+        var shorts = []
+        if a.starts_with("--") {
+            key = a[2:]
+            let eq = key.index_of("=")
+            if eq > 0 {
+                inline = key[eq + 1:]
+                key = key[:eq]
+            }
+            shorts = [key]
+        } else {
+            shorts = a[1:].chars()
+        }
+        var k = 0
+        while k < len(shorts) {
+            let o = shorts[k]
+            k += 1
+            var spec = null
+            for s in specs {
+                if s.short == o or s.long == o {
+                    spec = s
+                }
+            }
+            if spec == null {
+                if ignore_unknown {
+                    rest.push(a)
+                    break
+                }
+                err("${name}: unknown option ${a.starts_with("--") ? a : "-" + o}")
+                return 2
+            }
+            var val = null
+            if spec.value != "" {
+                if inline != null {
+                    val = inline
+                } elif not a.starts_with("--") and k < len(shorts) {
+                    val = join(shorts[k:], "")
+                    k = len(shorts)
+                } elif spec.value == "=" and j < len(args) {
+                    val = args[j]
+                    j += 1
+                } elif spec.value == "=" {
+                    err("${name}: option ${a} needs a value")
+                    return 2
+                }
+            }
+            for v in [spec.short, spec.long] {
+                if v == "" {
+                    continue
+                }
+                let cur = found[v] ?? []
+                found[v] = cur + [val ?? a]
+                if spec.value == "" and not spec.multi {
+                    found[v] = [a]
+                }
+            }
+        }
+    }
+    for (k, v) in items(found) {
+        var_set("_flag_" + k, v, len(SCOPES) > 0 ? "local" : "auto")
+    }
+    if (min_args >= 0 and len(rest) < min_args) or (max_args >= 0 and len(rest) > max_args) {
+        err("${name}: expected " + (min_args >= 0 ? "at least ${min_args}" : "at most ${max_args}") + " arguments")
+        return 2
+    }
+    var_set("argv", rest, len(SCOPES) > 0 ? "local" : "auto")
+    return 0
+}
+
+// "h/help", "n/name=", "v/verbose", "l=+", "x-long?"
+fn parse_optspec(s) {
+    var body = s
+    var value = ""
+    var multi = false
+    let eq = body.index_of("=")
+    if eq >= 0 {
+        let tail = body[eq + 1:]
+        body = body[:eq]
+        value = tail.starts_with("?") ? "?" : "="
+        multi = tail.index_of("+") >= 0
+    }
+    if body.ends_with("!") {
+        body = body[:-1]
+    }
+    var short = ""
+    var long = ""
+    let sl = body.index_of("/")
+    let dash = body.index_of("-")
+    if sl >= 0 {
+        short = body[:sl]
+        long = body[sl + 1:]
+    } elif dash == 1 {
+        short = body[:1]
+        long = body[2:]
+    } elif len(body) == 1 {
+        short = body
+    } else {
+        long = body
+    }
+    return {short: short, long: long, value: value, multi: multi}
+}
+
+// fish's path builtin
+fn builtin_path(argv) {
+    if len(argv) < 2 {
+        err("path: missing subcommand")
+        return 2
+    }
+    let sub = argv[1]
+    var quiet = false
+    var vals = []
+    var opts = {}
+    var done = false
+    for a in argv[2:] {
+        if not done and a == "--" {
+            done = true
+        } elif not done and a.starts_with("-") and len(a) > 1 {
+            if a == "-q" or a == "--quiet" {
+                quiet = true
+            }
+            opts[a] = true
+            if a.starts_with("--type=") {
+                opts.type = a[7:]
+            }
+        } else {
+            vals.push(a)
+        }
+    }
+    if len(vals) == 0 {
+        let input = stdin_text()
+        if input != null {
+            vals = [l for l in input.split("\n") if l != ""]
+        }
+    }
+    var outv = []
+    var ext = ""
+    if sub == "change-extension" {
+        ext = len(vals) > 0 ? vals[0] : ""
+        vals = vals[1:]
+    }
+    for p in vals {
+        var r = p
+        if sub == "basename" {
+            var q = p
+            while len(q) > 1 and q.ends_with("/") {
+                q = q[:-1]
+            }
+            r = q[last_index(q, "/") + 1:]
+            if (opts["-E"] ?? false) or (opts["--no-extension"] ?? false) {
+                let d = last_index(r, ".")
+                r = d > 0 ? r[:d] : r
+            }
+        } elif sub == "dirname" {
+            var q = p
+            while len(q) > 1 and q.ends_with("/") {
+                q = q[:-1]
+            }
+            let k = last_index(q, "/")
+            r = k < 0 ? "." : (k == 0 ? "/" : q[:k])
+        } elif sub == "extension" {
+            let base = p[last_index(p, "/") + 1:]
+            let d = last_index(base, ".")
+            r = d > 0 ? base[d:] : ""
+        } elif sub == "change-extension" {
+            let base_start = last_index(p, "/") + 1
+            let d = last_index(p[base_start:], ".")
+            let stem = d > 0 ? p[:base_start + d] : p
+            r = ext == "" ? stem : stem + (ext.starts_with(".") ? ext : "." + ext)
+        } elif sub == "normalize" or sub == "resolve" {
+            r = sub == "resolve" ? (os.realpath(p) ?? normalize_path(p)) : normalize_path(p)
+        } elif sub == "is" or sub == "filter" {
+            let s = os.stat(p)
+            var ok = s != null
+            let want = opts.type ?? ((opts["-f"] ?? false) ? "file" : (opts["-d"] ?? false) ? "dir" : "")
+            if ok and want == "file" {
+                ok = not s.dir
+            } elif ok and want == "dir" {
+                ok = s.dir
+            }
+            if ok and ((opts["-x"] ?? false) or (opts["--perm=exec"] ?? false)) {
+                ok = s.exec
+            }
+            if not ok {
+                continue
+            }
+        } elif sub == "sort" {
+            outv.push(p)
+            continue
+        } else {
+            err("path: unknown subcommand '${sub}'")
+            return 2
+        }
+        outv.push(r)
+    }
+    if sub == "sort" {
+        outv = outv.sort()
+    }
+    if not quiet {
+        for r in outv {
+            outl(r)
+        }
+    }
+    return len(outv) > 0 ? 0 : 1
+}
+
+fn normalize_path(p) {
+    let abs_ = p.starts_with("/")
+    var parts = []
+    for c in p.split("/") {
+        if c == "" or c == "." {
+            continue
+        }
+        if c == ".." and len(parts) > 0 and parts[-1] != ".." {
+            parts.pop()
+            continue
+        }
+        if c == ".." and abs_ {
+            continue
+        }
+        parts.push(c)
+    }
+    let r = (abs_ ? "/" : "") + join(parts, "/")
+    return r == "" ? "." : r
+}
+
+// fish list indices ("2", "-1", "1..3", "1 3") -> 1-based positions in a list of n
+fn fish_indices(spec, n) {
+    var out = []
+    for part in spec.replace(",", " ").split(" ") {
+        if part == "" {
+            continue
+        }
+        var a = 0
+        var b = 0
+        if part.index_of("..") >= 0 {
+            let ab = part.split("..")
+            a = ab[0] == "" ? 1 : int(ab[0])
+            b = ab[1] == "" ? -1 : int(ab[1])
+        } else {
+            a = int(part)
+            b = a
+        }
+        if a < 0 {
+            a = n + a + 1
+        }
+        if b < 0 {
+            b = n + b + 1
+        }
+        let step = a <= b ? 1 : -1
+        var x = a
+        loop {
+            if x >= 1 and not (x in out) {
+                out.push(x)
+            }
+            if x == b {
+                break
+            }
+            x += step
+        }
+    }
+    return out
+}
+
+// one record of the text input (here-string, here-doc, pipe text); null at its end
+fn take_input_line(delim) {
+    let inp = cur_input()
+    if inp == null or inp == "" {
+        return null
+    }
+    let k = inp.index_of(delim)
+    INPUT[-1] = k >= 0 ? inp[k + len(delim):] : ""
+    return k >= 0 ? inp[:k] : inp
+}
+
+// read: bash's -r -a -d -n -N -s -t -p -u and fish's -l -g -x -P --array -d
+fn builtin_read(argv0) {
+    // -ra → -r -a
+    var argv = [argv0[0]]
+    for a in argv0[1:] {
+        if a.starts_with("-") and not a.starts_with("--") and len(a) > 2 {
+            for c in a[1:].chars() {
+                argv.push("-" + c)
+            }
+        } else {
+            argv.push(a)
+        }
+    }
+    var names = []
+    var prompt = ""
+    var scope = "auto"
+    var raw = false
+    var array = null
+    var delim = "\n"
+    var nchars = -1
+    var silent = false
+    var export = false
+    var fish_list = false
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        let next = i + 1 < len(argv) ? argv[i + 1] : null
+        if (a == "-p" or a == "-P" or a == "--prompt-str") and next != null {
+            prompt = next
+            i += 2
+            continue
+        }
+        if a == "--prompt" and next != null {
+            prompt = capture_cmd(next)
+            i += 2
+            continue
+        }
+        if a == "-a" and next != null and not next.starts_with("-") {
+            // bash -a NAME and fish -a NAME: the words go into a list
+            array = next
+            i += 2
+            continue
+        }
+        if a == "--array" or a == "--list" {
+            fish_list = true
+        } elif (a == "-d" or a == "--delimiter") and next != null {
+            delim = next == "" ? "\0" : next
+            i += 2
+            continue
+        } elif (a == "-n" or a == "-N" or a == "--nchars") and next != null {
+            nchars = int(next)
+            i += 2
+            continue
+        } elif (a == "-t" or a == "-u" or a == "-i" or a == "-e" or a == "-c" or a == "-R") and next != null and a != "-e" and a != "-c" {
+            i += 2
+            continue
+        } elif a == "-r" {
+            raw = true
+        } elif a == "-s" or a == "--silent" {
+            silent = true
+        } elif a == "-l" or a == "--local" {
+            scope = "local"
+        } elif a == "-g" or a == "--global" {
+            scope = "global"
+        } elif a == "-x" or a == "--export" {
+            export = true
+        } elif a == "-z" or a == "--null" {
+            delim = "\0"
+        } elif a == "-L" or a == "--line" {
+            continue
+        } elif not a.starts_with("-") {
+            names.push(a)
+        }
+        i += 1
+    }
+    var line = null
+    if cur_input() != null {
+        if nchars >= 0 {
+            let inp = cur_input()
+            if inp == "" {
+                return 1
+            }
+            line = inp[:min(nchars, len(inp))]
+            INPUT[-1] = inp[min(nchars, len(inp)):]
+        } else {
+            line = take_input_line(delim)
+        }
+        if line == null {
+            return 1
+        }
+    } else {
+        if prompt != "" {
+            os.ewrite(prompt)
+        }
+        if nchars >= 0 or silent or delim != "\n" {
+            // character at a time from the terminal (or pipe)
+            let tty = os.isatty(0)
+            if tty {
+                raw_mode(true)
+            }
+            var got = ""
+            var ended = false
+            loop {
+                if nchars >= 0 and len(got) >= nchars {
+                    break
+                }
+                let k = os.read_key()
+                if k == "" {
+                    ended = got == ""
+                    break
+                }
+                if k == delim or (tty and delim == "\n" and k == "\r") {
+                    break
+                }
+                if tty and (k == "\x7f" or k == "\x08") {
+                    if len(got) > 0 {
+                        got = got[:-1]
+                        if not silent {
+                            os.write("\b \b")
+                        }
+                    }
+                    continue
+                }
+                if tty and k == "\x03" {
+                    raw_mode(false)
+                    os.write("\r\n")
+                    return 130
+                }
+                got = got + k
+                if not silent and tty {
+                    os.write(k)
+                }
+            }
+            if tty {
+                raw_mode(false)
+                os.write("\r\n")
+            }
+            if ended {
+                return 1
+            }
+            line = got
+        } else {
+            raw_mode(false)
+            line = os.read_line()
+            if line == null {
+                return 1
+            }
+        }
+    }
+    if not raw and BASH_SPLIT {
+        // backslash-newline joins; \x keeps x
+        var t = ""
+        var k = 0
+        while k < len(line) {
+            if line[k] == "\\" and k + 1 < len(line) {
+                t = t + line[k + 1]
+                k += 2
+                continue
+            }
+            t = t + line[k]
+            k += 1
+        }
+        line = t
+    }
+    if array != null {
+        var_set(array, ifs_split([line]), scope)
+        return 0
+    }
+    if len(names) == 0 {
+        names = ["REPLY"]
+        if not fish_list {
+            var_set("REPLY", [line], scope)
+            if export {
+                var_export("REPLY")
+            }
+            return 0
+        }
+    }
+    if fish_list {
+        var_set(names[0], ifs_split([line]), scope)
+        return 0
+    }
+    let parts = ifs_fields(line, len(names))
+    var k = 0
+    for n in names {
+        var_set(n, [k < len(parts) ? parts[k] : ""], scope)
+        if export {
+            var_export(n)
+        }
+        k += 1
+    }
+    return 0
+}
+
+// `read`'s split: up to n fields on $IFS, the last keeping the rest of the line
+fn ifs_fields(line, n) {
+    let ifs_v = var_lookup("IFS")
+    let ifs = ifs_v == null ? " \t\n" : join(ifs_v, "")
+    let ws = fn(c) {
+        return (c == " " or c == "\t" or c == "\n") and ifs.index_of(c) >= 0
+    }
+    var out = []
+    var i = 0
+    while i < len(line) and ws(line[i]) {
+        i += 1
+    }
+    while i < len(line) {
+        if len(out) == n - 1 {
+            var rest = line[i:]
+            while len(rest) > 0 and ws(rest[-1]) {
+                rest = rest[:-1]
+            }
+            out.push(rest)
+            return out
+        }
+        var j = i
+        while j < len(line) and ifs.index_of(line[j]) < 0 {
+            j += 1
+        }
+        out.push(line[i:j])
+        // skip the separator: whitespace around one non-space delimiter
+        while j < len(line) and ws(line[j]) {
+            j += 1
+        }
+        if j < len(line) and ifs.index_of(line[j]) >= 0 and not ws(line[j]) {
+            j += 1
+            while j < len(line) and ws(line[j]) {
+                j += 1
+            }
+        }
+        i = j
+    }
+    return out
+}

@@ -1,0 +1,703 @@
+// strings.zxx - fish's `string` builtin: collect escape join join0 length
+// lower match pad repeat replace shorten split split0 sub trim unescape upper.
+
+const STRING_SUBS = ["collect", "escape", "join", "join0", "length", "lower", "match", "pad", "repeat", "replace",
+                     "shorten", "split", "split0", "sub", "trim", "unescape", "upper"]
+
+// options that take a value, per short and long name
+const STRING_VALUED = {"n": "count", "m": "max", "w": "width", "c": "chars", "s": "start", "e": "end", "l": "length",
+                       "f": "fields", "count": "count", "max": "max", "width": "width", "chars": "chars", "char": "chars",
+                       "start": "start", "end": "end", "length": "length", "fields": "fields", "style": "style"}
+
+// options without a value, short -> long
+const STRING_FLAGS = {"q": "quiet", "a": "all", "i": "ignore-case", "r": "regex", "v": "invert", "e": "entire",
+                      "n": "index", "g": "groups-only", "f": "filter", "N": "no-newline", "V": "visible", "l": "left",
+                      "R": "right", "m": "max", "s": "start"}
+
+fn string_opts(sub, rest) {
+    var o = {}
+    var args = []
+    var i = 0
+    var done = false
+    while i < len(rest) {
+        let a = rest[i]
+        i += 1
+        if done or not a.starts_with("-") or a == "-" or (len(args) > 0 and not (sub in ["pad", "repeat", "shorten", "sub", "trim", "split", "split0", "match", "replace"])) {
+            args.push(a)
+            continue
+        }
+        if a == "--" {
+            done = true
+            continue
+        }
+        if a.starts_with("--") {
+            var name = a[2:]
+            var val = null
+            let eq = name.index_of("=")
+            if eq > 0 {
+                val = name[eq + 1:]
+                name = name[:eq]
+            }
+            if name == "char" {
+                name = "chars"
+            }
+            if name in STRING_VALUED and not (name in ["max", "start", "end"] and sub == "match") {
+                if val == null and i < len(rest) {
+                    val = rest[i]
+                    i += 1
+                }
+                o[STRING_VALUED[name]] = val ?? ""
+            } else {
+                o[name] = true
+            }
+            continue
+        }
+        // a negative number is an argument
+        if len(a) > 1 and "0" <= a[1] and a[1] <= "9" {
+            args.push(a)
+            continue
+        }
+        var k = 1
+        while k < len(a) {
+            let c = a[k]
+            let valued = c in STRING_VALUED and not (sub in ["match", "replace", "escape", "unescape", "collect", "trim", "length", "upper", "lower", "join", "join0"] and c in ["n", "e", "f", "m", "s", "l", "c"]) and not (sub in ["split", "split0"] and c in ["n", "r"]) and not (sub == "pad" and c == "r") and not (sub == "trim" and c == "l") and not (sub == "shorten" and c == "l")
+            if sub == "trim" and c == "c" {
+                o.chars = k + 1 < len(a) ? a[k + 1:] : (i < len(rest) ? rest[i] : "")
+                if k + 1 >= len(a) {
+                    i += 1
+                }
+                break
+            }
+            if valued {
+                let long = STRING_VALUED[c]
+                if k + 1 < len(a) {
+                    o[long] = a[k + 1:]
+                } elif i < len(rest) {
+                    o[long] = rest[i]
+                    i += 1
+                }
+                break
+            }
+            if sub == "trim" and c == "l" {
+                o.left = true
+            } elif sub == "trim" and c == "r" {
+                o.right = true
+            } elif sub == "pad" and c == "r" {
+                o.right = true
+            } elif sub in ["split", "split0"] and c == "r" {
+                o.right = true
+            } elif sub in ["split", "split0"] and c == "n" {
+                o["no-empty"] = true
+            } elif sub == "shorten" and c == "l" {
+                o.left = true
+            } else {
+                o[STRING_FLAGS[c] ?? c] = true
+            }
+            k += 1
+        }
+    }
+    return {o: o, args: args}
+}
+
+// fish (PCRE-style) regex -> POSIX extended regex
+fn pcre_to_ere(p) {
+    var out = ""
+    let cs = p.chars()
+    var i = 0
+    var cls = false
+    while i < len(cs) {
+        let c = cs[i]
+        if c == "\\" and i + 1 < len(cs) {
+            let e = cs[i + 1]
+            i += 2
+            let map = {"d": "0-9", "w": "A-Za-z0-9_", "s": "[:space:]"}
+            if e in map {
+                out = out + (cls ? map[e] : "[" + map[e] + "]")
+            } elif e in {"D": "0-9", "W": "A-Za-z0-9_", "S": "[:space:]"} {
+                let m = {"D": "0-9", "W": "A-Za-z0-9_", "S": "[:space:]"}[e]
+                out = out + "[^" + m + "]"
+            } elif e == "n" {
+                out = out + "\n"
+            } elif e == "t" {
+                out = out + "\t"
+            } elif e == "b" {
+                out = out + "\\b"
+            } else {
+                out = out + "\\" + e
+            }
+            continue
+        }
+        if c == "[" and not cls {
+            cls = true
+        } elif c == "]" and cls and not out.ends_with("[") and not out.ends_with("[^") {
+            cls = false
+        } elif c == "(" and not cls and i + 2 < len(cs) and cs[i + 1] == "?" and cs[i + 2] == ":" {
+            // non-capturing groups become plain groups
+            out = out + "("
+            i += 3
+            continue
+        }
+        out = out + c
+        i += 1
+    }
+    return out
+}
+
+// every match of `re` in `s`: [{start, end, groups}]
+fn regex_all(re, s, icase, all) {
+    var out = []
+    var start_at = 0
+    while start_at <= len(s) {
+        let m = os.regex_find(re, s, start_at, icase)
+        if m == null {
+            break
+        }
+        out.push(m)
+        if not all {
+            break
+        }
+        start_at = m.end > m.start ? m.end : m.start + 1
+    }
+    return out
+}
+
+// $1 / ${1} / \1 in a replacement
+fn regex_subst(rep, groups) {
+    var out = ""
+    let cs = rep.chars()
+    var i = 0
+    while i < len(cs) {
+        let c = cs[i]
+        if (c == "$" or c == "\\") and i + 1 < len(cs) and "0" <= cs[i + 1] and cs[i + 1] <= "9" {
+            let g = int(cs[i + 1])
+            out = out + (g < len(groups) ? groups[g] : "")
+            i += 2
+            continue
+        }
+        if c == "$" and i + 1 < len(cs) and cs[i + 1] == "{" {
+            let close = rep.index_of("}", i)
+            let g = int(rep[i + 2:close])
+            out = out + (g < len(groups) ? groups[g] : "")
+            i = close + 1
+            continue
+        }
+        if c == "\\" and i + 1 < len(cs) {
+            let e = cs[i + 1]
+            out = out + (e == "n" ? "\n" : e == "t" ? "\t" : e)
+            i += 2
+            continue
+        }
+        out = out + c
+        i += 1
+    }
+    return out
+}
+
+fn str_index_from(s, sub, start_at) {
+    if start_at > len(s) {
+        return -1
+    }
+    let k = s[start_at:].index_of(sub)
+    return k < 0 ? -1 : start_at + k
+}
+
+fn shell_escape_word(s) {
+    if s == "" {
+        return "''"
+    }
+    var plain = true
+    for c in s.chars() {
+        if not (is_name_char(c) or c in ["-", ".", "/", ",", ":", "+", "@", "%", "="]) {
+            plain = false
+            break
+        }
+    }
+    if plain {
+        return s
+    }
+    if s.index_of("'") < 0 and s.index_of("\n") < 0 {
+        return "'" + s + "'"
+    }
+    var out = ""
+    for c in s.chars() {
+        if c == "\n" {
+            out = out + "\\n"
+        } elif c == "\t" {
+            out = out + "\\t"
+        } elif is_name_char(c) or c in ["-", ".", "/", ",", ":", "+", "@", "%", "="] {
+            out = out + c
+        } else {
+            out = out + "\\" + c
+        }
+    }
+    return out
+}
+
+fn url_escape(s) {
+    let hex = "0123456789ABCDEF"
+    var out = ""
+    for c in s.chars() {
+        if is_name_char(c) or c in ["-", ".", "~", "/"] {
+            out = out + c
+        } else {
+            for b in utf8_bytes(c) {
+                out = out + "%" + hex[b / 16] + hex[b % 16]
+            }
+        }
+    }
+    return out
+}
+
+fn var_escape(s) {
+    var out = ""
+    for c in s.chars() {
+        if is_name_char(c) and c != "_" {
+            out = out + c
+        } else {
+            var h = ""
+            for b in utf8_bytes(c) {
+                h = h + "0123456789ABCDEF"[b / 16] + "0123456789ABCDEF"[b % 16]
+            }
+            out = out + "_" + h + "_"
+        }
+    }
+    return out
+}
+
+fn str_unescape(s, style) {
+    if style == "url" {
+        var bytes = []
+        var i = 0
+        while i < len(s) {
+            if s[i] == "%" and i + 2 <= len(s) - 1 {
+                bytes.push(hex_val(s[i + 1:i + 3]))
+                i += 3
+            } elif s[i] == "+" {
+                bytes.push(32)
+                i += 1
+            } else {
+                for b in utf8_bytes(s[i]) {
+                    bytes.push(b)
+                }
+                i += 1
+            }
+        }
+        return utf8_decode(bytes)
+    }
+    // script style: the shell's own quoting rules
+    let words = expand_word(s, true)
+    return join(words, " ")
+}
+
+fn builtin_string(argv) {
+    if len(argv) < 2 {
+        err("string: missing subcommand")
+        return 2
+    }
+    let sub = argv[1]
+    if not (sub in STRING_SUBS) {
+        err("string: unknown subcommand '${sub}'")
+        return 2
+    }
+    let p = string_opts(sub, argv[2:])
+    let o = p.o
+    var args = p.args
+    let quiet = o.quiet ?? false
+    // the leading arguments a subcommand takes before its strings
+    let lead = sub in ["join", "match", "split", "repeat"] and not (sub == "repeat" and o.count != null) ? 1 : (sub == "replace" ? 2 : 0)
+    let lead_n = sub == "repeat" and o.count == null ? 1 : lead
+    var heads = args[:min(lead_n, len(args))]
+    var vals = args[min(lead_n, len(args)):]
+    if len(vals) == 0 and not (sub in ["join0"] and false) {
+        let input = stdin_text()
+        if input != null {
+            if sub == "collect" {
+                vals = [input]
+            } elif sub == "split0" {
+                vals = [x for x in input.split("\0")]
+                if len(vals) > 0 and vals[-1] == "" {
+                    vals.pop()
+                }
+            } else {
+                vals = input.split("\n")
+                if len(vals) > 0 and vals[-1] == "" {
+                    vals.pop()
+                }
+            }
+        }
+    }
+    if sub == "upper" or sub == "lower" {
+        var changed = false
+        for a in vals {
+            let r = sub == "upper" ? a.upper() : a.lower()
+            changed = changed or r != a
+            if not quiet {
+                outl(r)
+            }
+        }
+        return changed ? 0 : 1
+    }
+    if sub == "length" {
+        var any = false
+        for a in vals {
+            let n = (o.visible ?? false) ? os.width(strip_ansi(a)) : len(a)
+            any = any or n > 0
+            if not quiet {
+                outl(str(n))
+            }
+        }
+        return any ? 0 : 1
+    }
+    if sub == "trim" {
+        let set = o.chars ?? " \t\n\r"
+        let both = not (o.left ?? false) and not (o.right ?? false)
+        var changed = false
+        for a in vals {
+            var s = 0
+            var e = len(a)
+            if both or (o.left ?? false) {
+                while s < e and set.index_of(a[s]) >= 0 {
+                    s += 1
+                }
+            }
+            if both or (o.right ?? false) {
+                while e > s and set.index_of(a[e - 1]) >= 0 {
+                    e -= 1
+                }
+            }
+            changed = changed or s > 0 or e < len(a)
+            if not quiet {
+                outl(a[s:e])
+            }
+        }
+        return changed ? 0 : 1
+    }
+    if sub == "join" or sub == "join0" {
+        let sep = sub == "join0" ? "\0" : (len(heads) > 0 ? heads[0] : "")
+        if len(vals) == 0 {
+            return 1
+        }
+        if not quiet {
+            out(join(vals, sep) + (sub == "join0" ? "\0" : "\n"))
+        }
+        return len(vals) > 1 ? 0 : 1
+    }
+    if sub == "collect" {
+        var t = join(vals, "\n")
+        if not (o["no-trim-newlines"] ?? false) {
+            while t.ends_with("\n") {
+                t = t[:-1]
+            }
+        }
+        if t != "" {
+            out(t + ((o["no-newline"] ?? false) ? "" : "\n"))
+        }
+        return t != "" ? 0 : 1
+    }
+    if sub == "repeat" {
+        let n = int(o.count ?? (len(heads) > 0 ? heads[0] : "1"))
+        let mx = o.max != null ? int(o.max) : -1
+        for a in vals {
+            var r = repeat(a, n)
+            if mx >= 0 and (o.count != null or mx > 0) {
+                r = mx > 0 and o.count == null ? repeat(a, mx / max(1, len(a)) + 1)[:mx] : r[:mx]
+            }
+            if not quiet {
+                out(r + ((o["no-newline"] ?? false) ? "" : "\n"))
+            }
+        }
+        return len(vals) > 0 ? 0 : 1
+    }
+    if sub == "pad" {
+        let c = o.chars ?? " "
+        var w = int(o.width ?? "0")
+        for a in vals {
+            w = max(w, os.width(a))
+        }
+        for a in vals {
+            let fill = repeat(c, (w - os.width(a)) / max(1, os.width(c)))
+            outl((o.right ?? false) ? a + fill : fill + a)
+        }
+        return 0
+    }
+    if sub == "shorten" {
+        let ell = o.chars ?? "…"
+        var w = o["max"] != null ? int(o["max"]) : -1
+        if w < 0 {
+            w = 1000000
+            for a in vals {
+                w = min(w, os.width(a))
+            }
+        }
+        var any = false
+        for a in vals {
+            if os.width(a) <= w {
+                outl(a)
+                continue
+            }
+            any = true
+            let keep = max(0, w - os.width(ell))
+            outl((o.left ?? false) ? ell + a[len(a) - keep:] : a[:keep] + ell)
+        }
+        return any ? 0 : 1
+    }
+    if sub == "escape" {
+        let style = o.style ?? "script"
+        for a in vals {
+            outl(style == "url" ? url_escape(a) : style == "var" ? var_escape(a) : style == "regex" ? regex_escape(a) : shell_escape_word(a))
+        }
+        return 0
+    }
+    if sub == "unescape" {
+        for a in vals {
+            outl(str_unescape(a, o.style ?? "script"))
+        }
+        return 0
+    }
+    if sub == "split" or sub == "split0" {
+        let sep = sub == "split0" ? "\0" : (len(heads) > 0 ? heads[0] : "")
+        let mx = o["max"] != null ? int(o["max"]) : -1
+        var fields = null
+        if o.fields != null {
+            fields = []
+            for f in o.fields.split(",") {
+                if f.index_of("-") > 0 {
+                    let ab = f.split("-")
+                    for x in int(ab[0])..=int(ab[1]) {
+                        fields.push(x)
+                    }
+                } else {
+                    fields.push(int(f))
+                }
+            }
+        }
+        var any = false
+        for a in vals {
+            var parts = []
+            if sep == "" {
+                parts = a.chars()
+            } elif mx < 0 {
+                parts = a.split(sep)
+            } elif o.right ?? false {
+                var rest = a
+                var tail = []
+                while len(tail) < mx {
+                    let k = last_index(rest, sep)
+                    if k < 0 {
+                        break
+                    }
+                    tail = [rest[k + len(sep):]] + tail
+                    rest = rest[:k]
+                }
+                parts = [rest] + tail
+            } else {
+                var rest = a
+                while len(parts) < mx {
+                    let k = rest.index_of(sep)
+                    if k < 0 {
+                        break
+                    }
+                    parts.push(rest[:k])
+                    rest = rest[k + len(sep):]
+                }
+                parts.push(rest)
+            }
+            if o["no-empty"] ?? false {
+                parts = [x for x in parts if x != ""]
+            }
+            if fields != null {
+                var picked = []
+                for f in fields {
+                    if f >= 1 and f <= len(parts) {
+                        picked.push(parts[f - 1])
+                    }
+                }
+                parts = picked
+            }
+            any = any or len(parts) > 1
+            if not quiet {
+                for x in parts {
+                    outl(x)
+                }
+            }
+        }
+        return any ? 0 : 1
+    }
+    if sub == "replace" {
+        if len(heads) < 2 {
+            err("string replace: expected a pattern and a replacement")
+            return 2
+        }
+        let all = o.all ?? false
+        let icase = o["ignore-case"] ?? false
+        var count = 0
+        for a in vals {
+            var r = a
+            if o.regex ?? false {
+                let re = pcre_to_ere(heads[0])
+                let ms = regex_all(re, a, icase, all)
+                r = ""
+                var at = 0
+                for m in ms {
+                    r = r + a[at:m.start] + regex_subst(heads[1], m.groups)
+                    at = m.end
+                }
+                r = r + a[at:]
+                count += len(ms)
+            } else {
+                let pat = icase ? heads[0].lower() : heads[0]
+                let hay = icase ? a.lower() : a
+                r = ""
+                var at = 0
+                loop {
+                    let k = pat == "" ? -1 : str_index_from(hay, pat, at)
+                    if k < 0 {
+                        break
+                    }
+                    r = r + a[at:k] + heads[1]
+                    at = k + len(pat)
+                    count += 1
+                    if not all {
+                        break
+                    }
+                }
+                r = r + a[at:]
+            }
+            if not quiet and (not (o.filter ?? false) or r != a) {
+                outl(r)
+            }
+        }
+        return count > 0 ? 0 : 1
+    }
+    if sub == "match" {
+        if len(heads) < 1 {
+            err("string match: expected a pattern")
+            return 2
+        }
+        let icase = o["ignore-case"] ?? false
+        let invert = o.invert ?? false
+        var matched = 0
+        for a in vals {
+            if o.regex ?? false {
+                let re = pcre_to_ere(heads[0])
+                let ms = regex_all(re, a, icase, o.all ?? false)
+                let hit = len(ms) > 0
+                if hit == invert {
+                    if invert {
+                        matched += 1
+                        if not quiet {
+                            outl(a)
+                        }
+                    }
+                    continue
+                }
+                matched += 1
+                if quiet {
+                    continue
+                }
+                for m in ms {
+                    if o.index ?? false {
+                        outl("${m.start + 1} ${m.end - m.start}")
+                    } elif o.entire ?? false {
+                        outl(a)
+                    } else {
+                        let gs = (o["groups-only"] ?? false) ? m.groups[1:] : m.groups
+                        for g in gs {
+                            outl(g)
+                        }
+                    }
+                }
+            } else {
+                var pat = heads[0]
+                var subject = a
+                if icase {
+                    pat = pat.lower()
+                    subject = a.lower()
+                }
+                let hit = os.fnmatch(pat, subject)
+                if hit != invert {
+                    matched += 1
+                    if not quiet {
+                        outl((o.index ?? false) ? "1 ${len(a)}" : a)
+                    }
+                }
+            }
+        }
+        return matched > 0 ? 0 : 1
+    }
+    if sub == "sub" {
+        let n0 = o.start != null ? int(o.start) : 1
+        for value in vals {
+            let n = len(value)
+            var first = n0 > 0 ? n0 - 1 : max(0, n + n0)
+            first = min(first, n)
+            var last = n
+            if o.end != null {
+                let e = int(o.end)
+                last = e > 0 ? e : max(0, n + e + 1)
+                last = min(max(last, 0), n)
+            } elif o.length != null {
+                last = min(n, max(first, first + max(0, int(o.length))))
+            }
+            if o.end != null and o.length != null {
+                last = min(last, first + max(0, int(o.length)))
+            }
+            if not quiet {
+                outl(value[first:max(first, last)])
+            }
+        }
+        return len(vals) > 0 ? 0 : 1
+    }
+    return 2
+}
+
+fn regex_escape(s) {
+    var out = ""
+    for c in s.chars() {
+        out = out + (c in [".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "^", "$", "|", "\\", "/"] ? "\\" + c : c)
+    }
+    return out
+}
+
+// UTF-8 bytes of one character
+fn utf8_bytes(c) {
+    let o = os.ord(c)
+    if o < 128 {
+        return [o]
+    }
+    if o < 2048 {
+        return [192 + o / 64, 128 + o % 64]
+    }
+    if o < 65536 {
+        return [224 + o / 4096, 128 + (o / 64) % 64, 128 + o % 64]
+    }
+    return [240 + o / 262144, 128 + (o / 4096) % 64, 128 + (o / 64) % 64, 128 + o % 64]
+}
+
+fn utf8_decode(bytes) {
+    var out = ""
+    var i = 0
+    while i < len(bytes) {
+        let b = bytes[i]
+        var n = 0
+        var cp = b
+        if b >= 240 {
+            n = 3
+            cp = b % 8
+        } elif b >= 224 {
+            n = 2
+            cp = b % 16
+        } elif b >= 192 {
+            n = 1
+            cp = b % 32
+        }
+        var k = 1
+        while k <= n and i + k < len(bytes) {
+            cp = cp * 64 + bytes[i + k] % 64
+            k += 1
+        }
+        out = out + os.chr(cp)
+        i += n + 1
+    }
+    return out
+}

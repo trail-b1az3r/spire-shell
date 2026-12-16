@@ -6,8 +6,86 @@ var EXPORTED = {}
 var SCOPES = []          // innermost last; each a map name -> list
 var STATUS = 0
 var PIPESTATUS = [0]
+var ATTRS = {}           // name -> {i, l, u, r, x, A, n} from declare/typeset/readonly
 
-fn var_lookup(name) {
+// a nameref (declare -n) stands for the variable it names
+fn resolve_ref(name) {
+    var n = name
+    var hops = 0
+    while n in ATTRS and (ATTRS[n].n ?? "") != "" and hops < 8 {
+        n = ATTRS[n].n
+        hops += 1
+    }
+    return n
+}
+
+fn attr(name, a) {
+    return name in ATTRS and (ATTRS[name][a] ?? false)
+}
+
+fn set_attr(name, a, v) {
+    if not (name in ATTRS) {
+        ATTRS[name] = {}
+    }
+    ATTRS[name][a] = v
+}
+
+// associative arrays are stored as [key1, value1, key2, value2, ...]
+fn is_assoc(name) {
+    return attr(resolve_ref(name), "A")
+}
+
+fn assoc_get(v, k) {
+    var i = 0
+    while i + 1 < len(v) {
+        if v[i] == k {
+            return v[i + 1]
+        }
+        i += 2
+    }
+    return null
+}
+
+fn assoc_put(v, k, val) {
+    var out = [x for x in v]
+    var i = 0
+    while i + 1 < len(out) {
+        if out[i] == k {
+            out[i + 1] = val
+            return out
+        }
+        i += 2
+    }
+    out.push(k)
+    out.push(val)
+    return out
+}
+
+fn assoc_del(v, k) {
+    var out = []
+    var i = 0
+    while i + 1 < len(v) {
+        if v[i] != k {
+            out.push(v[i])
+            out.push(v[i + 1])
+        }
+        i += 2
+    }
+    return out
+}
+
+fn assoc_part(v, which) {
+    var out = []
+    var i = which
+    while i < len(v) {
+        out.push(v[i])
+        i += 2
+    }
+    return out
+}
+
+fn var_lookup(name0) {
+    let name = resolve_ref(name0)
     var i = len(SCOPES) - 1
     while i >= 0 {
         if name in SCOPES[i] {
@@ -46,7 +124,20 @@ fn env_text(name, vals) {
     return join(vals, name.ends_with("PATH") ? ":" : " ")
 }
 
-fn var_set(name, vals, scope = "auto") {
+fn var_set(name0, vals0, scope = "auto") {
+    let name = resolve_ref(name0)
+    var vals = vals0
+    if name in ATTRS {
+        if ATTRS[name].r ?? false {
+            err("${name}: readonly variable")
+            return
+        }
+        if ATTRS[name].l ?? false {
+            vals = [x.lower() for x in vals]
+        } elif ATTRS[name].u ?? false {
+            vals = [x.upper() for x in vals]
+        }
+    }
     if scope == "local" and len(SCOPES) > 0 {
         SCOPES[-1][name] = vals
         return
@@ -74,7 +165,15 @@ fn var_export(name) {
     os.setenv(name, env_text(name, v ?? []))
 }
 
-fn var_erase(name) {
+fn var_erase(name0) {
+    let name = resolve_ref(name0)
+    if attr(name, "r") {
+        err("${name}: readonly variable")
+        return false
+    }
+    if name in ATTRS and name == name0 {
+        remove(ATTRS, name)
+    }
     var i = len(SCOPES) - 1
     while i >= 0 {
         if name in SCOPES[i] {

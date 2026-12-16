@@ -16,6 +16,8 @@ import os
 #include "arith.zxx"
 #include "exec.zxx"
 #include "builtins.zxx"
+#include "strings.zxx"
+#include "bashext.zxx"
 #include "edit.zxx"
 #include "complete.zxx"
 #include "bind.zxx"
@@ -161,6 +163,22 @@ fn repl() {
     shell_exit(FLAGS.exit ? FLAGS.code : STATUS)
 }
 
+// a bash (or sh) script, by its name or its #! line: its unquoted
+// expansions are split into words on $IFS, as bash does
+fn is_bash_script(path, text) {
+    if path.ends_with(".fish") {
+        return false
+    }
+    if path.ends_with(".sh") or path.ends_with(".bash") or path.ends_with("rc") and path.index_of("bash") >= 0 {
+        return true
+    }
+    if text.starts_with("#!") {
+        let first = text.split("\n")[0]
+        return first.index_of("fish") < 0 and (first.index_of("bash") >= 0 or first.ends_with("/sh") or first.ends_with(" sh") or first.index_of("spire") >= 0 and first.index_of("--bash") >= 0)
+    }
+    return false
+}
+
 fn Main() {
     vars_import_env()
     run_source(FISH_HELPERS)
@@ -177,6 +195,7 @@ fn Main() {
             os.exit(127)
         }
         var_set("argv", args[1:])
+        BASH_SPLIT = is_bash_script(args[0], t)
         let st = run_source(t, args[0])
         shell_exit(FLAGS.exit ? FLAGS.code : st)
     }
