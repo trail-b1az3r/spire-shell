@@ -1629,6 +1629,9 @@ const BUILTINS = {
     "repeat": builtin_repeat,
     "is-at-least": builtin_is_at_least,
     "spire-zsh-plugin": builtin_zsh_plugin,
+    "spire-zsh-plug": builtin_zsh_plug,
+    "zparseopts": builtin_zparseopts,
+    "zsystem": builtin_zsystem,
     "return": builtin_return,
     "exit": builtin_exit,
     "break": builtin_break,
@@ -1641,6 +1644,8 @@ const BUILTINS = {
     "help": builtin_help,
     "random": builtin_random,
     "true": builtin_true,
+    ":": builtin_true,
+    "unalias": builtin_unalias,
     "false": builtin_false,
     "pwd": builtin_pwd,
     "math": builtin_math,
@@ -1675,4 +1680,42 @@ const BUILTINS = {
 // declare and friends reached through `builtin` or `command` (already expanded)
 fn builtin_declare_argv(argv) {
     return run_declare([shell_quote(a) for a in argv])
+}
+
+// unalias [-a] [-g] [-s] NAME...
+fn builtin_unalias(argv) {
+    var st = 0
+    let by_pattern = "-m" in argv[1:]
+    for n in argv[1:] {
+        if by_pattern and not n.starts_with("-") {
+            // -m PATTERN: drop every alias whose name matches
+            for tbl in [ALIASES, ZSH_GALIASES, ZSH_SALIASES] {
+                for k in keys(tbl) {
+                    if os.fnmatch(n, k) {
+                        remove(tbl, k)
+                    }
+                }
+            }
+            continue
+        }
+        if n == "-a" {
+            ALIASES = {}
+            continue
+        }
+        if n.starts_with("-") {
+            continue
+        }
+        var hit = false
+        for tbl in [ALIASES, ZSH_GALIASES, ZSH_SALIASES] {
+            if n in tbl {
+                remove(tbl, n)
+                hit = true
+            }
+        }
+        if not hit {
+            err("unalias: no such alias: ${n}")
+            st = 1
+        }
+    }
+    return st
 }

@@ -120,9 +120,81 @@ fn is_plain_name(s) {
 }
 
 // zsh forms of ${...}; null when it isn't one
+// where `sub` first appears outside any nested ${...}, or -1
+fn zsh_top_index(s, sub) {
+    var depth = 0
+    var i = 0
+    while i < len(s) {
+        if s[i] == "{" {
+            depth += 1
+        } elif s[i] == "}" {
+            depth -= 1
+        } elif depth == 0 and s[i:i + len(sub)] == sub {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+// ${name:#pattern} drops the values matching; with (M) it keeps only those
+fn zsh_match_filter(inner) {
+    var flags = []
+    var rest = inner
+    if inner.starts_with("(") {
+        let f = zsh_read_flags(inner)
+        if f == null {
+            return null
+        }
+        flags = f.flags
+        rest = inner[f.next:]
+    }
+    let k = zsh_top_index(rest, ":#")
+    if k <= 0 {
+        return null
+    }
+    let base = rest[:k]
+    let pat = join(expand_word(rest[k + 2:], true), " ")
+    let vals = base.starts_with("\$") ? expand_word(base, true) : zsh_param(base)
+    let keep = zsh_has(flags, "M")
+    var out = []
+    for v in vals {
+        if zsh_alt_match(pat, v) == keep {
+            out.push(v)
+        }
+    }
+    return out
+}
+
 fn zsh_brace(inner) {
     if inner.starts_with("+") and is_plain_name(inner[1:]) {
         return [var_lookup(inner[1:]) == null ? "0" : "1"]
+    }
+    let pb = inner.index_of("[")
+    if inner.starts_with("+") and pb > 1 and inner.ends_with("]") and is_plain_name(inner[1:pb]) {
+        // ${+arr[key]}: 1 when that element is set
+        let name = inner[1:pb]
+        let key = join(expand_word(inner[pb + 1:-1], true), " ")
+        let v = var_lookup(name)
+        if v == null {
+            return ["0"]
+        }
+        if is_assoc(name) {
+            return [assoc_get(v, key) == null ? "0" : "1"]
+        }
+        try {
+            var n = int(arith_eval(key))
+            n = n < 0 ? len(v) + n : n - 1
+            return [n >= 0 and n < len(v) ? "1" : "0"]
+        } catch e {
+            return ["0"]
+        }
+    }
+    if zsh_top_index(inner, ":#") > 0 {
+        let r = zsh_match_filter(inner)
+        if r != null {
+            return r
+        }
     }
     if inner.starts_with("(") {
         let f = zsh_read_flags(inner)
@@ -132,6 +204,18 @@ fn zsh_brace(inner) {
         return zsh_apply_flags(f.flags, inner[f.next:])
     }
     if inner.starts_with("\$") {
+        // ${${x}:-default} and ${${x}:+alt}
+        for op in [":-", ":+"] {
+            let k = zsh_top_index(inner, op)
+            if k > 0 {
+                let vals = expand_word(inner[:k], true)
+                let empty = len(vals) == 0 or (len(vals) == 1 and vals[0] == "")
+                if op == ":-" {
+                    return empty ? expand_word(inner[k + 2:], true) : vals
+                }
+                return empty ? [] : expand_word(inner[k + 2:], true)
+            }
+        }
         // ${${x}:t} and other nesting
         let m = zsh_split_mods(inner)
         let vals = expand_word(m == null ? inner : m.base, true)
@@ -1117,6 +1201,12 @@ fn zsh_plugin_file(name) {
                 return d + "/" + f
             }
         }
+        // a repo whose plugin file has another name, like zsh-z's zsh-z.plugin.zsh
+        for f in (os.listdir(d) ?? []).sort() {
+            if f.ends_with(".plugin.zsh") {
+                return d + "/" + f
+            }
+        }
     }
     return null
 }
@@ -1296,4 +1386,467 @@ fn zsh_alt_glob(pat) {
         }
     }
     return out.sort()
+}
+
+// ---- spire-zsh-plug: a yay-style zsh plugin manager ----
+//   spire-zsh-plug TEXT...   search, pick by number, install
+//   -Ss TEXT  search only    -S NAME... install    -R NAME... remove
+//   -Q  list installed       -Syu / -U / no args: update every clone
+
+fn zplug_dir() {
+    return os.home() + "/.local/share/zsh/plugins"
+}
+
+fn zplug_c(code, s) {
+    return tty_out() ? "\u{1b}[" + code + "m" + s + "\u{1b}[0m" : s
+}
+
+fn zplug_list() {
+    return var_lookup("spire_zsh_plugins") ?? []
+}
+
+fn zplug_save(list) {
+    run_source("set -U spire_zsh_plugins " + join([shell_quote(x) for x in list], " "))
+}
+
+fn zplug_fetch(url) {
+    for argv in [["curl", "-fsSL", "--max-time", "12", "-H", "Accept: application/vnd.github+json", url],
+                 ["wget", "-qO-", "-T", "12", url]] {
+        if os.which(argv[0]) != null {
+            let r = os.run([argv], {capture: true, stderr: "/dev/null"})
+            if r.status == 0 {
+                return r.output
+            }
+        }
+    }
+    return null
+}
+
+fn zplug_omz_dirs() {
+    var dirs = []
+    let custom = os.getenv("ZSH_CUSTOM") ?? var_get1("ZSH_CUSTOM")
+    if custom != null and custom != "" {
+        dirs.push(custom + "/plugins")
+    }
+    var omz = os.getenv("ZSH") ?? var_get1("ZSH")
+    if omz == null or omz == "" {
+        omz = os.home() + "/.oh-my-zsh"
+    }
+    dirs.push(omz + "/custom/plugins")
+    dirs.push(omz + "/plugins")
+    dirs.push("/usr/share/zsh/plugins")
+    return dirs
+}
+
+fn zplug_search(words) {
+    let text = join(words, " ").lower()
+    var found = []
+    var seen = {}
+    // plugins already on disk (oh-my-zsh, the system), installed by name
+    for d in zplug_omz_dirs() {
+        for n in (os.listdir(d) ?? []).sort() {
+            if n.lower().index_of(text) >= 0 and not (n in seen) {
+                seen[n] = true
+                found.push({src: d.starts_with("/usr") ? "system" : "omz", name: n, short: n, stars: -1, desc: tilde(d + "/" + n)})
+            }
+        }
+    }
+    var q = ""
+    for c in text.chars() {
+        q = q + (c in "abcdefghijklmnopqrstuvwxyz0123456789-._" ? c : "+")
+    }
+    let body = zplug_fetch("https://api.github.com/search/repositories?q=" + q + "+zsh+in:name,description,topics&sort=stars&per_page=25")
+    if body == null {
+        err("spire-zsh-plug: couldn't reach GitHub search")
+    } else {
+        try {
+            for r in json_parse(body)["items"] ?? [] {
+                let blob = (r["name"] + " " + (r["description"] ?? "") + " " + join(r["topics"] ?? [], " ")).lower()
+                if blob.index_of("zsh") < 0 or (r["full_name"] in seen) {
+                    continue
+                }
+                seen[r["full_name"]] = true
+                found.push({src: "github", name: r["full_name"], short: r["name"], stars: int(str(r["stargazers_count"] ?? 0)), desc: str(r["description"] ?? "")})
+            }
+        } catch e {
+            err("spire-zsh-plug: bad answer from GitHub search")
+        }
+    }
+    return found
+}
+
+fn zplug_stars(n) {
+    if n >= 1000 {
+        let k = n / 100
+        return str(k / 10) + "." + str(k % 10) + "k"
+    }
+    return str(n)
+}
+
+fn zplug_installed(p) {
+    return p.short in zplug_list()
+}
+
+// yay's layout: the best match is number 1, printed last, next to the prompt
+fn zplug_show(found, numbered) {
+    var i = len(found)
+    while i >= 1 {
+        let p = found[i - 1]
+        var head = (numbered ? zplug_c("35", str(i)) + " " : "") + zplug_c("1;34", p.src + "/") + zplug_c("1", p.name)
+        if p.stars >= 0 {
+            head = head + " " + zplug_c("33", "★" + zplug_stars(p.stars))
+        }
+        if zplug_installed(p) {
+            head = head + " " + zplug_c("1;36", "(Installed)")
+        }
+        outl(head)
+        if p.desc != "" {
+            outl("    " + p.desc)
+        }
+        i -= 1
+    }
+}
+
+// "1 2 3", "1-3", "^4", commas too; nothing picked means nothing
+fn zplug_pick(ans, n) {
+    var want = []
+    var drop = []
+    for t in ans.replace(",", " ").split(" ") {
+        let tok = t.trim()
+        if tok == "" {
+            continue
+        }
+        let neg = tok.starts_with("^")
+        let body = neg ? tok[1:] : tok
+        var lo = 0
+        var hi = 0
+        try {
+            if body.index_of("-") > 0 {
+                let ab = body.split("-")
+                lo = parse_int(ab[0])
+                hi = parse_int(ab[1])
+            } else {
+                lo = parse_int(body)
+                hi = lo
+            }
+        } catch e {
+            continue
+        }
+        for k in lo..(hi + 1) {
+            if k >= 1 and k <= n {
+                if neg {
+                    drop.push(k)
+                } elif not (k in want) {
+                    want.push(k)
+                }
+            }
+        }
+    }
+    if len(want) == 0 and len(drop) > 0 {
+        want = [k for k in 1..(n + 1)]
+    }
+    return [k for k in want if not (k in drop)]
+}
+
+fn zplug_install(p) {
+    if p.src == "github" {
+        let dest = zplug_dir() + "/" + p.short
+        if os.stat(dest) == null {
+            os.mkdir(zplug_dir())
+            os.ewrite(zplug_c("1;34", "::") + " Cloning " + p.name + "...\n")
+            if os.run([["git", "clone", "--depth", "1", "https://github.com/" + p.name + ".git", dest]], {}).status != 0 {
+                err("spire-zsh-plug: git clone of ${p.name} failed")
+                return 1
+            }
+        }
+    }
+    var list = zplug_list()
+    if not (p.short in list) {
+        list.push(p.short)
+        zplug_save(list)
+    }
+    if zsh_plugin_file(p.short) == null {
+        err("spire-zsh-plug: ${p.short} has no .plugin.zsh, .zsh or init.zsh to load")
+        return 1
+    }
+    let st = load_zsh_plugin(p.short)
+    os.ewrite(zplug_c("1;32", "::") + " " + p.short + (st == 0 ? " installed and loaded\n" : " installed, but loading it failed\n"))
+    return st
+}
+
+fn zplug_by_name(name) {
+    if name.index_of("/") > 0 {
+        return {src: "github", name: name, short: name[last_index(name, "/") + 1:], stars: -1, desc: ""}
+    }
+    return {src: "local", name: name, short: name, stars: -1, desc: ""}
+}
+
+fn zplug_remove(name) {
+    var list = zplug_list()
+    if not (name in list) {
+        err("spire-zsh-plug: ${name} isn't installed")
+        return 1
+    }
+    zplug_save([x for x in list if x != name])
+    let dest = zplug_dir() + "/" + name
+    if name.index_of("/") < 0 and name.index_of("..") < 0 and name != "" and os.stat(dest) != null {
+        os.run([["rm", "-rf", "--", dest]], {})
+    }
+    os.ewrite(zplug_c("1;32", "::") + " removed " + name + " (open a new shell to unload it)\n")
+    return 0
+}
+
+fn zplug_update() {
+    var st = 0
+    var any = false
+    for n in (os.listdir(zplug_dir()) ?? []).sort() {
+        let d = zplug_dir() + "/" + n
+        if os.stat(d + "/.git") == null {
+            continue
+        }
+        any = true
+        os.ewrite(zplug_c("1;34", "::") + " Updating " + n + "...\n")
+        if os.run([["git", "-C", d, "pull", "--ff-only", "-q"]], {}).status != 0 {
+            st = 1
+        }
+    }
+    if not any {
+        os.ewrite(" there is nothing to do\n")
+    }
+    return st
+}
+
+fn builtin_zsh_plug(argv) {
+    let a = argv[1:]
+    if len(a) == 0 or a[0] == "-Syu" or a[0] == "-U" or a[0] == "--update" {
+        return zplug_update()
+    }
+    let op = a[0]
+    if op == "-h" or op == "--help" {
+        outl("usage: spire-zsh-plug TEXT...    search GitHub and oh-my-zsh, pick by number, install")
+        outl("       spire-zsh-plug -Ss TEXT   search only")
+        outl("       spire-zsh-plug -S NAME... install owner/repo or an oh-my-zsh plugin")
+        outl("       spire-zsh-plug -R NAME... remove")
+        outl("       spire-zsh-plug -Q         list installed")
+        outl("       spire-zsh-plug -Syu       update every cloned plugin (also with no arguments)")
+        return 0
+    }
+    if op == "-Q" or op == "--list" {
+        return builtin_zsh_plugin(["spire-zsh-plugin"])
+    }
+    if op == "-S" {
+        var st = 0
+        for n in a[1:] {
+            if zplug_install(zplug_by_name(n)) != 0 {
+                st = 1
+            }
+        }
+        return st
+    }
+    if op == "-R" {
+        var st = 0
+        for n in a[1:] {
+            if zplug_remove(n) != 0 {
+                st = 1
+            }
+        }
+        return st
+    }
+    let search_only = op == "-Ss" or op == "-s" or op == "--search"
+    let words = search_only ? a[1:] : a
+    if len(words) == 0 {
+        err("spire-zsh-plug: search for what?")
+        return 2
+    }
+    let found = zplug_search(words)
+    if len(found) == 0 {
+        err("spire-zsh-plug: no plugins match")
+        return 1
+    }
+    zplug_show(found, not search_only)
+    if search_only {
+        return 0
+    }
+    os.ewrite(zplug_c("1;32", "==>") + " Plugins to install (eg: 1 2 3, 1-3 or ^4)\n" + zplug_c("1;32", "==>") + " ")
+    let ans = os.read_line()
+    if ans == null {
+        return 1
+    }
+    let picks = zplug_pick(ans, len(found))
+    if len(picks) == 0 {
+        os.ewrite(" there is nothing to do\n")
+        return 0
+    }
+    var st = 0
+    for k in picks {
+        if zplug_install(found[k - 1]) != 0 {
+            st = 1
+        }
+    }
+    return st
+}
+
+// zsh's (a|b) alternation in a [[ x == pattern ]] test
+fn zsh_alt_match(pat, s) {
+    let a = pat.index_of("(")
+    if a < 0 or pat.index_of("|") < 0 or (a > 0 and pat[a - 1] in ["@", "!", "+", "*", "?"]) {
+        return os.fnmatch(pat, s)
+    }
+    var depth = 0
+    var b = -1
+    for i in a..len(pat) {
+        if pat[i] == "(" {
+            depth += 1
+        } elif pat[i] == ")" {
+            depth -= 1
+            if depth == 0 {
+                b = i
+                break
+            }
+        }
+    }
+    if b < 0 {
+        return os.fnmatch(pat, s)
+    }
+    for choice in pat[a + 1:b].split("|") {
+        if zsh_alt_match(pat[:a] + choice + pat[b + 1:], s) {
+            return true
+        }
+    }
+    return false
+}
+
+// zparseopts [-D -E -F -K -a ARR -A ASSOC] [--] SPEC...: reads options off $argv
+//   spec: name, name: (takes a value), name+ (repeatable), name=array
+fn builtin_zparseopts(argv) {
+    var del = false
+    var keep_going = false
+    var fail_unknown = false
+    var keep_old = false
+    var def_arr = null
+    var def_assoc = null
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "-D" {
+            del = true
+        } elif a == "-E" {
+            keep_going = true
+        } elif a == "-F" {
+            fail_unknown = true
+        } elif a == "-K" {
+            keep_old = true
+        } elif a == "-M" {
+        } elif a == "-a" and i + 1 < len(argv) {
+            i += 1
+            def_arr = argv[i]
+        } elif a == "-A" and i + 1 < len(argv) {
+            i += 1
+            def_assoc = argv[i]
+        } elif a == "--" {
+            i += 1
+            break
+        } else {
+            break
+        }
+        i += 1
+    }
+    var specs = []
+    for s in argv[i:] {
+        var body = s
+        var dest = null
+        let eq = s.index_of("=")
+        if eq > 0 {
+            body = s[:eq]
+            dest = s[eq + 1:]
+        }
+        var takes = false
+        while len(body) > 1 and (body.ends_with(":") or body.ends_with("+") or body.ends_with("-")) {
+            if body.ends_with(":") {
+                takes = true
+            }
+            body = body[:-1]
+        }
+        specs.push({opt: "-" + body, takes: takes, dest: dest})
+    }
+    var found = {}
+    var order = []
+    var assoc = []
+    let args = var_lookup("argv") ?? []
+    var rest = []
+    var k = 0
+    while k < len(args) {
+        let a = args[k]
+        if a == "--" or a == "-" {
+            if a == "--" and del {
+                k += 1
+            }
+            break
+        }
+        var hit = null
+        var val = null
+        if a.starts_with("-") {
+            for sp in specs {
+                if a == sp.opt {
+                    hit = sp
+                    break
+                }
+                if sp.takes and a.starts_with(sp.opt) and len(a) > len(sp.opt) {
+                    hit = sp
+                    val = a[len(sp.opt):]
+                    break
+                }
+            }
+        }
+        if hit == null {
+            if fail_unknown and a.starts_with("-") {
+                err("zparseopts: bad option: ${a}")
+                return 1
+            }
+            if not keep_going {
+                break
+            }
+            rest.push(a)
+            k += 1
+            continue
+        }
+        if hit.takes and val == null {
+            if k + 1 >= len(args) {
+                err("zparseopts: missing argument for option: ${hit.opt}")
+                return 1
+            }
+            k += 1
+            val = args[k]
+        }
+        let d = hit.dest ?? def_arr
+        if d != null {
+            if not (d in found) {
+                found[d] = []
+                order.push(d)
+            }
+            found[d].push(hit.opt)
+            if val != null {
+                found[d].push(val)
+            }
+        }
+        if def_assoc != null {
+            assoc = assoc_put(assoc, hit.opt, val ?? "")
+        }
+        k += 1
+    }
+    for d in order {
+        var_set(d, found[d])
+    }
+    if def_assoc != null and (len(assoc) > 0 or not keep_old) {
+        var_set(def_assoc, assoc)
+    }
+    if del {
+        var_set("argv", rest + args[k:])
+    }
+    return 0
+}
+
+// zsystem: Spire has no flock or zsh/system module, so callers fall back
+fn builtin_zsystem(argv) {
+    return 1
 }

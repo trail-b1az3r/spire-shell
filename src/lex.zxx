@@ -51,6 +51,10 @@ fn lex(src) {
         if op != null {
             toks.push({t: "op", v: op, s: i, e: i + len(op)})
             i += len(op)
+            // zsh's &! and &| (background and disown) act like &
+            if op == "&" and i < n and (cs[i] == "!" or cs[i] == "|") and (i + 1 >= n or is_blank(cs[i + 1]) or cs[i + 1] == "\n" or cs[i + 1] == ";") {
+                i += 1
+            }
             if op == "\n" and len(pending) > 0 {
                 // the lines after this one are here-document bodies
                 for h in pending {
@@ -96,6 +100,7 @@ fn lex(src) {
         var sq = false
         var dq = false
         var depth = 0
+        var opens = []
         while i < n {
             let d = cs[i]
             if not sq and not dq and depth == 0 {
@@ -115,8 +120,13 @@ fn lex(src) {
                 dq = not dq
             } elif not sq and (d == "(" or (d == "{" and len(w) > 0 and w[-1] == "$")) {
                 depth += 1
+                opens.push(d)
             } elif not sq and (d == ")" or d == "}") and depth > 0 {
-                depth -= 1
+                // a bare {a} inside ( ... ) doesn't close the paren
+                if (d == ")" and opens[-1] == "(") or (d == "}" and opens[-1] == "{") {
+                    depth -= 1
+                    opens.pop()
+                }
             }
             w = w + d
             i += 1

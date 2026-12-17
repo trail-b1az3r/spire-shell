@@ -37,3 +37,19 @@ beta
 7
 match
 QUIET
+multiline-cond
+alt-pattern
+opt-on
+foo / bar baz
+/base/rel
+anon arg
+body
+cleanup
+always-status=3
+empty-fn
+zdef=5
+-c -x [foo bar] 3
+has-c
+fdline
+closed
+disowned

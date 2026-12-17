@@ -182,5 +182,22 @@ Spire looks for each name in `~/.zsh/plugins/NAME`, `~/.config/zsh/plugins/NAME`
 
 `spire-zsh-plugin` lists them; `spire-zsh-plugin NAME` loads one now.
 
+### spire-zsh-plug
+
+A plugin manager that works like yay. `spire-zsh-plug TEXT` searches GitHub
+and your oh-my-zsh and system plugin folders, lists the matches with the best
+one numbered 1 at the bottom, and asks which to install (`1 2 3`, `1-3`, `^4`).
+GitHub plugins are cloned into `~/.local/share/zsh/plugins`, added to the
+universal `spire_zsh_plugins` list and loaded at once.
+
+| Command | Does |
+| --- | --- |
+| `spire-zsh-plug TEXT` | search, pick by number, install |
+| `spire-zsh-plug -Ss TEXT` | search only |
+| `spire-zsh-plug -S NAME...` | install `owner/repo`, or an oh-my-zsh plugin by name |
+| `spire-zsh-plug -R NAME...` | remove from the list and delete its clone |
+| `spire-zsh-plug -Q` | list installed plugins |
+| `spire-zsh-plug -Syu` | update every cloned plugin (also with no arguments) |
+
 Plugins that draw on zsh's line editor internals (`$BUFFER`, `region_highlight`)
 load without errors, but those parts don't change Spire's editor.

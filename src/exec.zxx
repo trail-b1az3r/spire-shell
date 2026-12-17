@@ -266,6 +266,21 @@ fn run_node(n) {
             return set_status(2)
         }
     }
+    if k == "always" {
+        // zsh: { body } always { cleanup }: cleanup runs however body ends
+        var st = 0
+        try {
+            st = run_node(n.body)
+        } catch e {
+            let keep = STATUS
+            run_node(n.after)
+            STATUS = keep
+            throw e
+        }
+        run_node(n.after)
+        STATUS = st
+        return st
+    }
     if k == "subshell" {
         return set_status(run_subshell(n.body))
     }
@@ -426,6 +441,9 @@ fn with_redirs_inproc(redirs, body) {
     var saved_err = -1
     for r in redirs {
         let target = r.target == "" ? "" : expand_text(r.target)
+        if (r.fdvar ?? null) != null and target != "/dev/null" {
+            var_set(r.fdvar, [target], "global")
+        }
         if r.op == ">" or r.op == "&>" {
             capture_to = target
             append = false
@@ -761,6 +779,9 @@ fn run_external(stages, redirs, err_to_pipe = false) {
     var opts = {}
     for r in redirs {
         let target = r.target == "" ? "" : expand_text(r.target)
+        if (r.fdvar ?? null) != null and target != "/dev/null" {
+            var_set(r.fdvar, [target], "global")
+        }
         if r.op == ">" {
             opts.stdout = target
         } elif r.op == ">>" {

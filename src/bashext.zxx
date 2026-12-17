@@ -70,8 +70,8 @@ fn run_declare(words) {
         return print_declare(names, flags)
     }
     let in_func = len(SCOPES) > 0
-    let scope = cmd == "local" or (in_func and cmd != "readonly" and not (flags.g ?? false)) ? "local" : (flags.g ?? false ? "global" : "auto")
-    if cmd == "local" and not in_func {
+    let scope = (cmd == "local" and in_func) or (in_func and cmd != "readonly" and not (flags.g ?? false)) ? "local" : (flags.g ?? false ? "global" : "auto")
+    if cmd == "local" and not in_func and not ZSH_MODE {
         err("local: can only be used in a function")
         return 1
     }

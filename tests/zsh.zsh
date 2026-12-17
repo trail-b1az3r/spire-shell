@@ -54,3 +54,26 @@ echo $v
 [[ $name == hello* ]] && echo match
 upper() { echo ${1:u} }
 upper quiet
+# zsh syntax that real plugins use
+if [[ a == a ||
+      b == c ]]; then echo multiline-cond; fi
+OSTYPE=msys
+[[ $OSTYPE == (cygwin|msys) ]] && echo alt-pattern
+setopt ksh_arrays; [[ -o KSH_ARRAYS ]] && echo opt-on; unsetopt ksh_arrays
+zl=(foo bar baz)
+echo ${zl:#ba*} / ${(M)zl:#ba*}
+zp=rel; echo ${${(M)zp:#/*}:-/base/$zp}
+() { echo anon $1 } arg
+zt() { { echo body; return 3 } always { echo cleanup } }
+zt; echo always-status=$?
+ze(){}
+ze && echo empty-fn
+: ${ZDEF=5}; echo zdef=$ZDEF
+zo() { local -A opts; zparseopts -E -D -A opts -- c x:; echo "${(k)opts} [$*] ${opts[-x]}"; (( ${+opts[-c]} )) && echo has-c }
+zo -c foo -x 3 bar
+exec {zfd}>|/tmp/spire-zfd-test
+print fdline >&$zfd
+cat /tmp/spire-zfd-test
+echo closed 2>&-
+sleep 0 &!
+echo disowned

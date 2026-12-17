@@ -417,10 +417,10 @@ fn mtime_cmp(op, a, b) {
 
 fn binary_test(a, op, b, patterns) {
     if op == "=" or op == "==" {
-        return patterns ? os.fnmatch(b, a) : a == b
+        return patterns ? zsh_alt_match(b, a) : a == b
     }
     if op == "!=" {
-        return patterns ? not os.fnmatch(b, a) : a != b
+        return patterns ? not zsh_alt_match(b, a) : a != b
     }
     if op == "<" {
         return a < b
@@ -515,6 +515,12 @@ fn c_atom(S, a, o, p) {
         S.pos += 3
         return binary_test(t[i], t[i + 1], t[i + 2], p)
     }
+    if t[i] == "-o" and i + 1 < n {
+        // zsh: [[ -o OPTION ]] is true when the option is on
+        S.pos += 2
+        let o = zsh_opt_name(t[i + 1])
+        return zsh_opt(o.name) == o.enable
+    }
     if t[i] in UNARY_TESTS and i + 1 < n {
         S.pos += 2
         return file_test(t[i], t[i + 1])
@@ -579,6 +585,8 @@ fn cond_tokens(words) {
         }
         if w in ["&&", "||", "!", "<", ">"] {
             out.push(w)
+        } elif k >= 2 and (words[k - 2] in ["==", "=", "!="]) and w.starts_with("(") and w.index_of("|") > 0 {
+            out.push(join(expand_word(w, true), " ")) // a zsh (a|b) pattern, not a group
         } elif w.starts_with("(") and w.ends_with(")") and len(w) >= 2 {
             out.push("(")
             for x in cond_tokens([t.v for t in lex(w[1:-1]).toks]) {
