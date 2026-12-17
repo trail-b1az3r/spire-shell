@@ -144,21 +144,43 @@ and `status` subcommands.
 
 ## zsh support
 
-Scripts ending in `.zsh`, or starting with a zsh shebang, run in zsh mode.
-Spire understands zsh parameter flags (`${(U)x}`, `${(j:,:)arr}`,
-`${(s:,:)str}`, `${(f)text}`, `${(k)map}`, `${(o)arr}`, `${(u)arr}`),
-modifiers (`${x:t}`, `:h`, `:r`, `:e`, `:u`, `:l`, `:a`), `${+var}`,
-`repeat N`, `foreach`, `for x (a b c) { ... }`, `setopt`/`unsetopt`,
-`autoload`, `typeset`, `print`, `whence`, `zstyle`, `bindkey`,
-`add-zsh-hook`, the `precmd`/`preexec`/`chpwd` hooks, and zsh plugins.
+Files ending in `.zsh` (and `.zshrc`), or starting with a zsh shebang, run
+in zsh mode. Functions remember the mode they were written in, so a zsh
+plugin's functions keep working at the fish prompt.
+
+- **Parameter flags:** `${(U)x}` `(L)` `(C)` `(j:,:)` `(s:,:)` `(f)` `(F)`
+  `(z)` `(k)` `(v)` `(o)` `(O)` `(n)` `(i)` `(u)` `(q)` `(Q)` `(t)` `(P)`
+  `(%)` `(#)` `(@)`, and nesting like `${(j:,:)${(s: :)x}}`.
+- **Modifiers:** `${f:t}` `:h` `:r` `:e` `:u` `:l` `:a` `:A` `:q`, chained
+  (`${f:t:r}`), and bare `$f:t`.
+- **Parameters:** `${+var}`, arrays counted from 1 (`$arr[1]`, `${arr[2,3]}`),
+  `$path` tied to `$PATH`, `$fpath`, `typeset -U`.
+- **Globs:** `**/*.txt`, qualifiers `*(.)` `*(/)` `*(@)` `*(*)` `*(N)` `*(om)`
+  `*([1])`, and alternation `*.(txt|md)`.
+- **Syntax:** `for x (a b c) cmd`, `for x (a b) { ... }`, `foreach x (a b) ... end`,
+  `repeat N cmd`, `repeat N do ... done`, `{ cmd }` without a `;`, `function f { }`.
+- **Builtins:** `setopt`/`unsetopt`, `emulate`, `autoload -Uz` (from `$fpath`),
+  `print` (`-n -r -l -N -P -u2`), `whence`/`where`, `zstyle`, `bindkey`, `zle -N`,
+  `add-zsh-hook`, `is-at-least`, `noglob`, `rehash`, `zmodload`, `compinit`,
+  `compdef`, `alias -g` and `alias -s`.
+- **Hooks:** `precmd`, `preexec`, `chpwd` and `zshexit` functions, and their
+  `*_functions` arrays.
 
 ### zsh plugins
 
-Set `spire_zsh_plugins` to plugin names. Spire looks for each in
-`~/.zsh/plugins/NAME/`, `$ZSH_CUSTOM/plugins/NAME/` and
-`$ZSH/plugins/NAME/` (oh-my-zsh), and sources `NAME.plugin.zsh`,
-`NAME.zsh` or `init.zsh`.
+Set `spire_zsh_plugins` in your config to load plugins at startup:
 
 ```fish
 set -U spire_zsh_plugins zsh-autosuggestions git
 ```
+
+Spire looks for each name in `~/.zsh/plugins/NAME`, `~/.config/zsh/plugins/NAME`,
+`~/.local/share/zsh/plugins/NAME`, `/usr/share/zsh/plugins/NAME`,
+`$ZSH_CUSTOM/plugins/NAME` and `$ZSH/plugins/NAME` (oh-my-zsh, default
+`~/.oh-my-zsh`), and sources `NAME.plugin.zsh`, `NAME.zsh`, `init.zsh` or
+`NAME.zsh-theme`. A full path works too.
+
+`spire-zsh-plugin` lists them; `spire-zsh-plugin NAME` loads one now.
+
+Plugins that draw on zsh's line editor internals (`$BUFFER`, `region_highlight`)
+load without errors, but those parts don't change Spire's editor.

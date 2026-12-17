@@ -24,6 +24,7 @@ import os
 #include "bind.zxx"
 #include "fishext.zxx"
 #include "spirex.zxx"
+#include "zsh.zxx"
 
 var INTERACTIVE = false
 
@@ -125,6 +126,7 @@ fn repl() {
     if not NO_CONFIG {
         load_fish_config()
         load_spire_config()
+        load_zsh_plugins()
     }
     refresh_colors()
     for c in INIT_CMDS {
@@ -136,6 +138,7 @@ fn repl() {
         reap_jobs()
         run_pending_traps()
         emit_event("event:fish_prompt")
+        zsh_hook("precmd")
         set_title(null)
         let pr = make_prompt()
         // dim ⏎ marks output that didn't end with a newline (as fish does)
@@ -169,6 +172,7 @@ fn repl() {
         }
         emit_event("event:fish_preexec")
         set_title(line)
+        zsh_hook("preexec", [line, line, line])
         let t0 = os.time_ms()
         try {
             run_node(r.node)
@@ -294,6 +298,12 @@ fn Main() {
         var_set("argv", args[1:])
         BASH_SPLIT = is_bash_script(args[0], t)
         BASH_MODE = BASH_SPLIT
+        if is_zsh_script(args[0], t) {
+            BASH_SPLIT = false
+            BASH_MODE = true
+            ZSH_MODE = true
+            zsh_enter()
+        }
         let st = run_source(t, args[0])
         shell_exit(FLAGS.exit ? FLAGS.code : st)
     }

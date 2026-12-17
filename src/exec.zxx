@@ -110,7 +110,29 @@ fn run_source_inner(src, path) {
     if r.status == "empty" {
         return 0
     }
-    return run_node(r.node)
+    SOURCE_STACK.push(path)
+    var st = 0
+    try {
+        st = run_node(r.node)
+    } catch e {
+        SOURCE_STACK.pop()
+        throw e
+    }
+    SOURCE_STACK.pop()
+    return st
+}
+
+var SOURCE_STACK = []
+
+// the file being run or sourced, or "" at the prompt
+fn current_file() {
+    for i in 0..len(SOURCE_STACK) {
+        let p = SOURCE_STACK[len(SOURCE_STACK) - 1 - i]
+        if p != "" {
+            return p
+        }
+    }
+    return ""
 }
 
 fn set_status(st) {
@@ -1018,7 +1040,29 @@ fn call_function(f, argv) {
     SCOPES.push(scope)
     ATTR_SAVES.push([])
     FN_STACK.push(f.name)
-    let st = run_node(f.body)
+    // a function runs in the dialect it was written in
+    let m = f.mode ?? null
+    let saved_mode = [BASH_SPLIT, BASH_MODE, ZSH_MODE]
+    if m != null {
+        BASH_SPLIT = m[0]
+        BASH_MODE = m[1]
+        ZSH_MODE = m[2]
+        if ZSH_MODE and not saved_mode[2] {
+            zsh_enter()
+        }
+    }
+    var st = 0
+    try {
+        st = run_node(f.body)
+    } catch e {
+        BASH_SPLIT = saved_mode[0]
+        BASH_MODE = saved_mode[1]
+        ZSH_MODE = saved_mode[2]
+        throw e
+    }
+    BASH_SPLIT = saved_mode[0]
+    BASH_MODE = saved_mode[1]
+    ZSH_MODE = saved_mode[2]
     FN_STACK.pop()
     restore_attrs()
     SCOPES.pop()
@@ -1056,6 +1100,9 @@ fn emit_event(tag) {
 fn on_var_set(name) {
     if name == "fish_user_paths" {
         apply_user_paths()
+    }
+    if name == "path" or name == "PATH" {
+        zsh_tie_path(name)
     }
     if len(FUNCS) > 0 {
         emit_event("var:" + name)

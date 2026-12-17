@@ -26,6 +26,9 @@ fn define_function(n) {
             os.trap(SIGNALS[e[4:]], "catch")
         }
     }
+    if n.mode == null {
+        n.mode = [BASH_SPLIT, BASH_MODE, ZSH_MODE]
+    }
     FUNCS[n.name] = n
 }
 
@@ -433,6 +436,7 @@ fn builtin_realpath(argv) {
 // ---- directory history: dirprev, dirnext, dirstack ----
 
 fn note_dir_change(old) {
+    zsh_hook("chpwd")
     if DIR_NAV {
         return
     }
@@ -865,6 +869,10 @@ fn has_func(name) {
 
 // command not found: fish_command_not_found when the user defines it
 fn not_found_argv(argv) {
+    let sfx = zsh_suffix_alias(argv)
+    if sfx != null {
+        return run_argv(sfx, [])
+    }
     if not IN_NOT_FOUND and has_func("fish_command_not_found") {
         IN_NOT_FOUND = true
         call_function(FUNCS["fish_command_not_found"], ["fish_command_not_found"] + argv)

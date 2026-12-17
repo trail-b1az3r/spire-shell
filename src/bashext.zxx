@@ -84,9 +84,12 @@ fn run_declare(words) {
                 SCOPES[-1][name] = (flags.a ?? false) or (flags.A ?? false) ? [] : (p[1] == null ? [] : [""])
             }
         }
-        for a in ["i", "l", "u", "x", "A", "a"] {
+        for a in ["i", "l", "u", "x", "A", "a", "U"] {
             if flags[a] ?? false {
                 set_attr(name, a, true)
+                if a == "U" and p[1] == null and var_lookup(name) != null {
+                    var_set(name, var_lookup(name))
+                }
                 if a == "l" {
                     set_attr(name, "u", false)
                 } elif a == "u" {

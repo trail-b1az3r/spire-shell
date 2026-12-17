@@ -31,3 +31,4 @@ keyword
 declare -A m=([apple]="red" )
 fallback hello
 007
+bob bob none 3

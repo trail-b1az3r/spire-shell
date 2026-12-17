@@ -264,7 +264,7 @@ fn read_var(cs, i) {
         let n = int(cs[j])
         let argv = var_lookup("argv") ?? []
         if n == 0 {
-            return {vals: ["spire"], next: j + 1}
+            return {vals: var_lookup("0") ?? ["spire"], next: j + 1}
         }
         return {vals: n <= len(argv) ? [argv[n - 1]] : [], next: j + 1}
     }
@@ -329,11 +329,23 @@ fn read_var(cs, i) {
             }
         }
     }
+    if ZSH_MODE {
+        let zm = zsh_bare_mods(cs, j, vals)
+        if zm != null {
+            return zm
+        }
+    }
     return {vals: vals, next: j}
 }
 
 // ${...}
 fn brace_var(inner) {
+    if inner.starts_with("(") or inner.starts_with("+") or inner.starts_with("\${") or inner.starts_with("\$(") or ZSH_MODE {
+        let z = zsh_brace(inner)
+        if z != null {
+            return z
+        }
+    }
     if inner.starts_with("!") and (inner.ends_with("[@]") or inner.ends_with("[*]")) {
         // ${!arr[@]}: an array's indices, or an associative array's keys
         let name = inner[1:-3]
@@ -380,7 +392,7 @@ fn brace_var(inner) {
             let el = assoc ? assoc_get(v, join(expand_word(idx, true), " ")) : bash_index(v, idx)
             return [str(len(el ?? ""))]
         }
-        let v = var_lookup(rest) ?? []
+        let v = is_digits(rest) ? positional(rest) : (var_lookup(rest) ?? [])
         if len(v) > 1 {
             return [str(len(v))]
         }
@@ -392,7 +404,7 @@ fn brace_var(inner) {
     }
     let name = inner[:j]
     var op = inner[j:]
-    var v = name == "@" or name == "*" ? (var_lookup("argv") ?? []) : path_join_bash(name, var_lookup(name) ?? [])
+    var v = name == "@" or name == "*" ? (var_lookup("argv") ?? []) : (is_digits(name) ? positional(name) : path_join_bash(name, var_lookup(name) ?? []))
     if op.starts_with("[") and op.index_of("]") > 0 {
         // bash arrays: ${arr[@]} every element, ${arr[i]} one (from 0)
         let close = op.index_of("]")
@@ -460,7 +472,7 @@ fn brace_var(inner) {
         let colon = op.starts_with(":")
         let kind = colon ? op[1] : op[0]
         let word = op[colon ? 2 : 1:]
-        let unset = var_lookup(name) == null
+        let unset = is_digits(name) ? len(v) == 0 : var_lookup(name) == null
         let empty = unset or (colon and join(v, "") == "")
         if kind == "-" {
             return empty ? expand_one_text(word) : v
@@ -586,6 +598,7 @@ fn expand_simple(raw, noglob = false) {
     var words = [""]
     var pat = [""]
     var globbing = false
+    var zquals = null
     var any = false
     var i = 0
     if n > 0 and cs[0] == "~" and (n == 1 or cs[1] == "/") {
@@ -753,6 +766,22 @@ fn expand_simple(raw, noglob = false) {
             i = p.next
             continue
         }
+        if c == "(" and ZSH_MODE {
+            // zsh: *(.) glob qualifiers at the end of a pattern; otherwise text
+            let p = scan_parens(cs, i)
+            if globbing and p.next >= n and zsh_quals_ok(p.text) {
+                zquals = p.text
+            } else {
+                // zsh alternation: *.(txt|md) is a pattern
+                add("(" + p.text + ")", false)
+                if p.text.index_of("|") >= 0 {
+                    globbing = true
+                }
+                any = true
+            }
+            i = p.next
+            continue
+        }
         if c == "(" and i > 0 and cs[i - 1] in ["@", "?", "*", "+", "!"] and SHOPTS.extglob {
             // an extglob group: @(a|b) stays pattern text
             let p = scan_parens(cs, i)
@@ -786,7 +815,11 @@ fn expand_simple(raw, noglob = false) {
     var out = []
     var k = 0
     for w in words {
-        let matches = os.glob(pat[k])
+        let matches = zquals != null ? zsh_glob(pat[k], zquals) : (ZSH_MODE ? zsh_alt_glob(pat[k]) : os.glob(pat[k]))
+        if zquals != null and len(matches) == 0 and zquals.index_of("N") >= 0 {
+            k += 1
+            continue
+        }
         if len(matches) > 0 {
             for m in matches {
                 out.push(m)
@@ -844,4 +877,26 @@ fn path_join_bash(name, vals) {
         return [join(vals, ":")]
     }
     return vals
+}
+
+fn is_digits(s) {
+    if s == "" {
+        return false
+    }
+    for c in s.chars() {
+        if c < "0" or c > "9" {
+            return false
+        }
+    }
+    return true
+}
+
+// $1, ${10}; $0 is the script (or "spire")
+fn positional(name) {
+    let n = int(name)
+    if n == 0 {
+        return var_lookup("0") ?? ["spire"]
+    }
+    let argv = var_lookup("argv") ?? []
+    return n <= len(argv) ? [argv[n - 1]] : []
 }

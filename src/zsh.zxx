@@ -1,0 +1,1299 @@
+// zsh support: parameter flags and modifiers, zsh builtins, hooks and plugins.
+
+var ZSH_MODE = false      // running a zsh script or a zsh plugin
+var ZSH_OPTS = {}         // setopt names, lower case with no underscores
+var ZSTYLES = []          // [pattern, style, values]
+var ZSH_KEYS = {}         // bindkey: key sequence -> widget
+var ZSH_WIDGETS = {}      // zle -N: widget -> function
+var ZSH_GALIASES = {}     // alias -g
+var ZSH_SALIASES = {}     // alias -s: suffix -> command
+var ZSH_AUTOLOAD = {}     // autoload'ed names waiting for their file
+
+fn is_zsh_script(path, text) {
+    if path.ends_with(".zsh") or path.ends_with(".zshrc") or path.ends_with("/.zshenv") or
+       path.ends_with("/.zprofile") or path.ends_with(".zsh-theme") {
+        return true
+    }
+    if text.starts_with("#!") {
+        let first = text.split("\n")[0]
+        return first.index_of("zsh") >= 0
+    }
+    return false
+}
+
+fn zsh_opt_name(s) {
+    var n = s.lower().replace("_", "")
+    if n.starts_with("no") and not (n in ["notify", "nomatch"]) {
+        return {name: n[2:], enable: false}
+    }
+    return {name: n, enable: true}
+}
+
+fn zsh_opt(name) {
+    return ZSH_OPTS[name] ?? false
+}
+
+// ---------- ${...} extensions ----------
+
+const ZSH_MODS = ["t", "h", "r", "e", "u", "l", "a", "A", "q", "Q"]
+
+fn zsh_modify(v, mods) {
+    var out = v
+    for m in mods {
+        out = [zsh_modify1(x, m) for x in out]
+    }
+    return out
+}
+
+fn zsh_modify1(x, m) {
+    if m == "t" {
+        let s = x.ends_with("/") and len(x) > 1 ? x[:-1] : x
+        let k = last_index(s, "/")
+        return k < 0 ? s : s[k + 1:]
+    }
+    if m == "h" {
+        let k = last_index(x, "/")
+        return k < 0 ? "." : (k == 0 ? "/" : x[:k])
+    }
+    if m == "r" or m == "e" {
+        let slash = last_index(x, "/")
+        let dot = last_index(x, ".")
+        if dot <= slash + 1 {
+            return m == "r" ? x : ""
+        }
+        return m == "r" ? x[:dot] : x[dot + 1:]
+    }
+    if m == "u" {
+        return x.upper()
+    }
+    if m == "l" {
+        return x.lower()
+    }
+    if m == "a" {
+        return normalize_path(x.starts_with("/") ? x : os.cwd() + "/" + x)
+    }
+    if m == "A" {
+        return os.realpath(x) ?? normalize_path(x.starts_with("/") ? x : os.cwd() + "/" + x)
+    }
+    if m == "q" {
+        return shell_quote(x)
+    }
+    if m == "Q" {
+        return zsh_unquote(x)
+    }
+    return x
+}
+
+fn zsh_unquote(x) {
+    if len(x) >= 2 and ((x[0] == "'" and x[-1] == "'") or (x[0] == "\"" and x[-1] == "\"")) {
+        return x[1:-1]
+    }
+    return x.replace("\\", "")
+}
+
+// trailing :t:r... after a name; returns {base, mods} or null
+fn zsh_split_mods(s) {
+    var mods = []
+    var rest = s
+    loop {
+        let n = len(rest)
+        if n >= 2 and rest[n - 2] == ":" and rest[n - 1] in ZSH_MODS {
+            mods = [rest[n - 1]] + mods
+            rest = rest[:n - 2]
+        } else {
+            break
+        }
+    }
+    return len(mods) == 0 ? null : {base: rest, mods: mods}
+}
+
+fn is_plain_name(s) {
+    if s == "" {
+        return false
+    }
+    for c in s.chars() {
+        if not is_name_char(c) {
+            return false
+        }
+    }
+    return true
+}
+
+// zsh forms of ${...}; null when it isn't one
+fn zsh_brace(inner) {
+    if inner.starts_with("+") and is_plain_name(inner[1:]) {
+        return [var_lookup(inner[1:]) == null ? "0" : "1"]
+    }
+    if inner.starts_with("(") {
+        let f = zsh_read_flags(inner)
+        if f == null {
+            return null
+        }
+        return zsh_apply_flags(f.flags, inner[f.next:])
+    }
+    if inner.starts_with("\$") {
+        // ${${x}:t} and other nesting
+        let m = zsh_split_mods(inner)
+        let vals = expand_word(m == null ? inner : m.base, true)
+        return m == null ? vals : zsh_modify(vals, m.mods)
+    }
+    if not ZSH_MODE {
+        return null
+    }
+    let m = zsh_split_mods(inner)
+    if m != null and (is_plain_name(m.base) or m.base.ends_with("]") or m.base in ["@", "*"]) {
+        return zsh_modify(zsh_param(m.base), m.mods)
+    }
+    // ${arr[2]} counts from 1 in zsh
+    let br = inner.index_of("[")
+    if br > 0 and inner.ends_with("]") and is_plain_name(inner[:br]) and not is_assoc(inner[:br]) {
+        let idx = inner[br + 1:-1]
+        if idx != "@" and idx != "*" {
+            let v = var_lookup(inner[:br]) ?? []
+            try {
+                if idx.index_of(",") >= 0 {
+                    let ab = idx.split(",")
+                    var a = int(arith_eval(ab[0]))
+                    var b = int(arith_eval(ab[1]))
+                    a = a < 0 ? len(v) + a + 1 : a
+                    b = b < 0 ? len(v) + b + 1 : b
+                    return v[max(0, a - 1):min(len(v), b)]
+                }
+                var i = int(arith_eval(idx))
+                i = i < 0 ? len(v) + i : i - 1
+                return i >= 0 and i < len(v) ? [v[i]] : []
+            } catch e {
+                return null
+            }
+        }
+    }
+    return null
+}
+
+// (flags) at the start of ${...}: {flags: [{f, arg}], next}
+fn zsh_read_flags(s) {
+    var flags = []
+    var i = 1
+    while i < len(s) and s[i] != ")" {
+        let c = s[i]
+        if c in ["j", "s", "l", "r", "Z"] and i + 1 < len(s) {
+            let d = s[i + 1]
+            let close = d == "(" ? ")" : d == "[" ? "]" : d == "{" ? "}" : d == "<" ? ">" : d
+            var k = i + 2
+            while k < len(s) and s[k] != close {
+                k += 1
+            }
+            if k >= len(s) {
+                return null
+            }
+            flags.push({f: c, arg: s[i + 2:k]})
+            i = k + 1
+            continue
+        }
+        flags.push({f: c, arg: ""})
+        i += 1
+    }
+    if i >= len(s) {
+        return null
+    }
+    return {flags: flags, next: i + 1}
+}
+
+fn zsh_has(flags, f) {
+    for x in flags {
+        if x.f == f {
+            return true
+        }
+    }
+    return false
+}
+
+fn zsh_arg(flags, f) {
+    for x in flags {
+        if x.f == f {
+            return x.arg
+        }
+    }
+    return null
+}
+
+fn zsh_apply_flags(flags, rest) {
+    var vals = []
+    let m = zsh_split_mods(rest)
+    let target = m != null and (is_plain_name(m.base) or m.base.starts_with("\$")) ? m.base : rest
+    if target.starts_with("\$") or target.starts_with("\"") or target.starts_with("'") {
+        vals = expand_word(target, true)
+    } elif is_plain_name(target) and is_assoc(target) {
+        let raw = var_lookup(target) ?? []
+        let ks = assoc_part(raw, 0)
+        let vs = assoc_part(raw, 1)
+        if zsh_has(flags, "k") and zsh_has(flags, "v") {
+            for i in 0..len(ks) {
+                vals.push(ks[i])
+                vals.push(vs[i])
+            }
+        } else {
+            vals = zsh_has(flags, "k") ? ks : vs
+        }
+    } elif is_plain_name(target) and zsh_has(flags, "P") {
+        vals = brace_var(var_get1(target))
+    } elif target == "" {
+        vals = []
+    } else {
+        vals = brace_var(target)
+    }
+    if m != null and target == m.base {
+        vals = zsh_modify(vals, m.mods)
+    }
+    if zsh_has(flags, "t") {
+        if not is_plain_name(target) or var_lookup(target) == null {
+            return [""]
+        }
+        if is_assoc(target) {
+            return ["association"]
+        }
+        let raw = var_lookup(target)
+        return [len(raw) > 1 or attr(target, "a") ? "array" : "scalar"]
+    }
+    // split
+    let sep = zsh_arg(flags, "s")
+    if sep != null {
+        var out = []
+        for x in vals {
+            for p in x.split(sep) {
+                if p != "" {
+                    out.push(p)
+                }
+            }
+        }
+        vals = out
+    }
+    if zsh_has(flags, "f") {
+        var out = []
+        for x in vals {
+            for p in x.split("\n") {
+                if p != "" {
+                    out.push(p)
+                }
+            }
+        }
+        vals = out
+    }
+    if zsh_has(flags, "z") {
+        var out = []
+        for x in vals {
+            let lx = lex(x)
+            for t in lx.toks {
+                if t.t == "w" {
+                    out.push(t.v)
+                }
+            }
+        }
+        vals = out
+    }
+    if zsh_has(flags, "Q") {
+        vals = [zsh_unquote(x) for x in vals]
+    }
+    // order
+    if zsh_has(flags, "u") {
+        var seen = {}
+        var out = []
+        for x in vals {
+            if not (x in seen) {
+                seen[x] = true
+                out.push(x)
+            }
+        }
+        vals = out
+    }
+    if zsh_has(flags, "o") or zsh_has(flags, "O") {
+        let ci = zsh_has(flags, "i")
+        if zsh_has(flags, "n") {
+            vals = zsh_sort_num(vals)
+        } else {
+            vals = ci ? zsh_sort_ci(vals) : vals.sort()
+        }
+        if zsh_has(flags, "O") {
+            vals = reverse(vals)
+        }
+    }
+    // case
+    if zsh_has(flags, "U") {
+        vals = [x.upper() for x in vals]
+    } elif zsh_has(flags, "L") {
+        vals = [x.lower() for x in vals]
+    } elif zsh_has(flags, "C") {
+        vals = [zsh_capitalize(x) for x in vals]
+    }
+    if zsh_has(flags, "q") {
+        vals = [shell_quote(x) for x in vals]
+    }
+    if zsh_has(flags, "%") {
+        vals = [zsh_prompt_expand(x) for x in vals]
+    }
+    if zsh_has(flags, "#") {
+        vals = [str(len(x)) for x in vals]
+    }
+    // join
+    let j = zsh_arg(flags, "j")
+    if j != null {
+        return [join(vals, j)]
+    }
+    if zsh_has(flags, "F") {
+        return [join(vals, "\n")]
+    }
+    return vals
+}
+
+fn zsh_capitalize(x) {
+    var out = ""
+    var start = true
+    for c in x.chars() {
+        let alnum = is_name_char(c)
+        out = out + (alnum and start ? c.upper() : (alnum ? c.lower() : c))
+        start = not alnum
+    }
+    return out
+}
+
+fn zsh_sort_ci(vals) {
+    var out = [] + vals
+    // insertion sort on lowercase
+    for i in 1..len(out) {
+        let x = out[i]
+        var k = i - 1
+        while k >= 0 and out[k].lower() > x.lower() {
+            out[k + 1] = out[k]
+            k -= 1
+        }
+        out[k + 1] = x
+    }
+    return out
+}
+
+fn zsh_num(x) {
+    try {
+        return float(x)
+    } catch e {
+        return 0
+    }
+}
+
+fn zsh_sort_num(vals) {
+    var out = [] + vals
+    for i in 1..len(out) {
+        let x = out[i]
+        var k = i - 1
+        while k >= 0 and zsh_num(out[k]) > zsh_num(x) {
+            out[k + 1] = out[k]
+            k -= 1
+        }
+        out[k + 1] = x
+    }
+    return out
+}
+
+// $name:t without braces (zsh only); returns {vals, next} or null
+fn zsh_bare_mods(cs, j, vals) {
+    var mods = []
+    var k = j
+    while ZSH_MODE and k + 1 < len(cs) and cs[k] == ":" and cs[k + 1] in ZSH_MODS and
+          (k + 2 >= len(cs) or not is_name_char(cs[k + 2]) or cs[k + 2] == ":") {
+        mods.push(cs[k + 1])
+        k += 2
+    }
+    if len(mods) == 0 {
+        return null
+    }
+    return {vals: zsh_modify(vals, mods), next: k}
+}
+
+// ---------- glob qualifiers: *(.) *(/) *(@) *(N) *(om) ----------
+
+fn zsh_quals_ok(q) {
+    if q == "" {
+        return false
+    }
+    for c in q.chars() {
+        if not (c in [".", "/", "@", "N", "o", "O", "n", "m", "L", "D", "x", "r", "w", "*", "-", "^", "[", "]", ",", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn zsh_glob(pat, quals) {
+    var got = zsh_alt_glob(pat)
+    var out = []
+    var neg = false
+    for f in got {
+        let st = os.stat(f)
+        if st == null {
+            continue
+        }
+        var ok = true
+        neg = false
+        for c in quals.chars() {
+            if c == "^" {
+                neg = not neg
+                continue
+            }
+            var t = true
+            if c == "." {
+                t = not st.dir and not (st.link ?? false)
+            } elif c == "/" {
+                t = st.dir
+            } elif c == "@" {
+                t = st.link ?? false
+            } elif c == "x" or c == "*" {
+                t = st.exec
+            } else {
+                continue
+            }
+            if t == neg {
+                ok = false
+            }
+        }
+        if ok {
+            out.push(f)
+        }
+    }
+    if quals.index_of("om") >= 0 or quals.index_of("Om") >= 0 {
+        out = zsh_sort_mtime(out)
+        if quals.index_of("Om") >= 0 {
+            out = reverse(out)
+        }
+    } elif quals.index_of("On") >= 0 {
+        out = reverse(out.sort())
+    }
+    // [1] or [1,3] picks
+    let b = quals.index_of("[")
+    if b >= 0 and quals.ends_with("]") {
+        try {
+            let sel = quals[b + 1:-1]
+            if sel.index_of(",") >= 0 {
+                let ab = sel.split(",")
+                out = out[max(0, int(ab[0]) - 1):min(len(out), int(ab[1]))]
+            } else {
+                let i = int(sel)
+                let k = i < 0 ? len(out) + i : i - 1
+                out = k >= 0 and k < len(out) ? [out[k]] : []
+            }
+        } catch e {
+        }
+    }
+    return out
+}
+
+// newest first, as zsh's (om)
+fn zsh_sort_mtime(files) {
+    if len(files) < 2 {
+        return files
+    }
+    let text = capture_cmd("command ls -1td -- " + join([shell_quote(f) for f in files], " "))
+    return [l for l in text.split("\n") if l != ""]
+}
+
+// ---------- builtins ----------
+
+fn builtin_setopt(argv) {
+    if len(argv) == 1 {
+        for k in keys(ZSH_OPTS).sort() {
+            if ZSH_OPTS[k] {
+                outl(k)
+            }
+        }
+        return 0
+    }
+    let turn_on = argv[0] == "setopt"
+    for a in argv[1:] {
+        if a.starts_with("-") {
+            continue
+        }
+        let o = zsh_opt_name(a)
+        ZSH_OPTS[o.name] = turn_on ? o.enable : not o.enable
+    }
+    return 0
+}
+
+fn builtin_emulate(argv) {
+    // emulate -L zsh: options for this function only; Spire keeps one set
+    for a in argv[1:] {
+        if a == "sh" or a == "ksh" or a == "bash" {
+            BASH_SPLIT = true
+        } elif a == "zsh" {
+            BASH_SPLIT = false
+            ZSH_MODE = true
+        }
+    }
+    return 0
+}
+
+fn zsh_fpath_find(name) {
+    for d in var_lookup("fpath") ?? [] {
+        let p = d + "/" + name
+        if os.stat(p) != null {
+            return p
+        }
+    }
+    return null
+}
+
+// autoload -Uz name...: define each function from its file in $fpath
+fn builtin_autoload(argv) {
+    var st = 0
+    for a in argv[1:] {
+        if a.starts_with("-") or a.starts_with("+") {
+            continue
+        }
+        var name = a
+        var path = null
+        if a.index_of("/") >= 0 {
+            path = a
+            name = a[last_index(a, "/") + 1:]
+        } else {
+            path = zsh_fpath_find(a)
+        }
+        if name in ["compinit", "bashcompinit", "promptinit", "colors", "add-zsh-hook", "is-at-least", "zmv", "vcs_info", "url-quote-magic", "bracketed-paste-magic", "edit-command-line", "up-line-or-beginning-search", "down-line-or-beginning-search"] and (path == null or name in BUILTINS) {
+            continue // built into Spire
+        }
+        if path == null {
+            ZSH_AUTOLOAD[name] = true
+            continue
+        }
+        let text = os.read_file(path)
+        if text == null {
+            st = 1
+            continue
+        }
+        // a file that only defines `name` runs as is; otherwise it's the body
+        if text.index_of(name + "()") >= 0 or text.index_of("function " + name) >= 0 {
+            zsh_run_text(text, path)
+        } else {
+            zsh_run_text(name + "() {\n" + text + "\n}\n", path)
+        }
+    }
+    return st
+}
+
+fn zsh_run_text(text, path) {
+    let s1 = BASH_SPLIT
+    let m1 = BASH_MODE
+    let z1 = ZSH_MODE
+    BASH_SPLIT = false
+    BASH_MODE = true
+    ZSH_MODE = true
+    zsh_enter()
+    var st = 0
+    try {
+        st = run_source(text, path)
+    } catch e {
+        BASH_SPLIT = s1
+        BASH_MODE = m1
+        ZSH_MODE = z1
+        throw e
+    }
+    BASH_SPLIT = s1
+    BASH_MODE = m1
+    ZSH_MODE = z1
+    return st
+}
+
+// zstyle PATTERN STYLE VALUES... / zstyle -s CTX STYLE VAR / -a / -b / -t / -d
+fn builtin_zstyle(argv) {
+    if len(argv) == 1 or argv[1] == "-L" {
+        for z in ZSTYLES {
+            outl("zstyle " + shell_quote(z[0]) + " " + z[1] + " " + join([shell_quote(x) for x in z[2]], " "))
+        }
+        return 0
+    }
+    let op = argv[1]
+    if op == "-d" {
+        let pat = len(argv) > 2 ? argv[2] : null
+        let style = len(argv) > 3 ? argv[3] : null
+        ZSTYLES = [z for z in ZSTYLES if not ((pat == null or z[0] == pat) and (style == null or z[1] == style))]
+        return 0
+    }
+    if op in ["-s", "-a", "-b", "-t", "-T", "-g"] {
+        if len(argv) < 4 {
+            return 1
+        }
+        let found = zstyle_lookup(argv[2], argv[3])
+        if op == "-t" or op == "-T" {
+            if found == null {
+                return op == "-T" ? 0 : 2
+            }
+            if len(argv) > 4 {
+                return len([x for x in found if x in argv[4:]]) > 0 ? 0 : 1
+            }
+            return len(found) > 0 and found[0] in ["true", "yes", "on", "1"] ? 0 : 1
+        }
+        if len(argv) < 5 {
+            return 1
+        }
+        if found == null {
+            return 1
+        }
+        if op == "-s" {
+            var_set(argv[4], [join(found, " ")])
+        } elif op == "-b" {
+            var_set(argv[4], [len(found) == 1 and found[0] in ["true", "yes", "on", "1"] ? "yes" : "no"])
+        } else {
+            var_set(argv[4], found)
+        }
+        return 0
+    }
+    if op.starts_with("-") or len(argv) < 3 {
+        return 0
+    }
+    ZSTYLES = [z for z in ZSTYLES if not (z[0] == argv[1] and z[1] == argv[2])]
+    ZSTYLES.push([argv[1], argv[2], argv[3:]])
+    return 0
+}
+
+fn zstyle_lookup(ctx, style) {
+    // the most specific pattern wins: the longest one
+    var best = null
+    var best_len = -1
+    for z in ZSTYLES {
+        if z[1] == style and glob_match(z[0], ctx) and len(z[0]) > best_len {
+            best = z[2]
+            best_len = len(z[0])
+        }
+    }
+    return best
+}
+
+fn glob_match(pat, s) {
+    return os.fnmatch(pat, s)
+}
+
+// bindkey: kept so `bindkey KEY` reports it, and common widgets work
+fn builtin_bindkey(argv) {
+    var args = []
+    var list = false
+    for a in argv[1:] {
+        if a in ["-e", "-v", "-a", "-M", "emacs", "viins", "vicmd", "main", "-r"] {
+            if a == "-v" {
+                var_set("fish_key_bindings", ["fish_vi_key_bindings"], "global")
+            } elif a == "-e" {
+                var_set("fish_key_bindings", ["fish_default_key_bindings"], "global")
+            }
+            continue
+        }
+        if a == "-L" {
+            list = true
+            continue
+        }
+        if a.starts_with("-") and len(a) > 1 and len(args) == 0 {
+            continue
+        }
+        args.push(a)
+    }
+    if len(args) == 0 {
+        for k in keys(ZSH_KEYS).sort() {
+            outl((list ? "bindkey " : "") + shell_quote(k) + " " + ZSH_KEYS[k])
+        }
+        return 0
+    }
+    if len(args) == 1 {
+        let w = ZSH_KEYS[args[0]]
+        if w == null {
+            return 1
+        }
+        outl(shell_quote(args[0]) + " " + w)
+        return 0
+    }
+    ZSH_KEYS[args[0]] = args[1]
+    // hand the binding to the line editor when it maps onto a function or a fish input
+    let fname = ZSH_WIDGETS[args[1]] ?? (args[1] in FUNCS ? args[1] : null)
+    let key = zsh_key_to_fish(args[0])
+    if key != null {
+        try {
+            if fname != null {
+                run_argv(["bind", key, fname], [])
+            } elif args[1] in ZSH_WIDGET_MAP {
+                run_argv(["bind", key, ZSH_WIDGET_MAP[args[1]]], [])
+            }
+        } catch e {
+        }
+    }
+    return 0
+}
+
+const ZSH_WIDGET_MAP = {
+    "beginning-of-line": "beginning-of-line", "end-of-line": "end-of-line",
+    "forward-word": "forward-word", "backward-word": "backward-word",
+    "backward-kill-word": "backward-kill-word", "kill-word": "kill-word",
+    "kill-line": "kill-line", "backward-kill-line": "backward-kill-line",
+    "up-line-or-history": "up-or-search", "down-line-or-history": "down-or-search",
+    "up-line-or-beginning-search": "history-prefix-search-backward",
+    "down-line-or-beginning-search": "history-prefix-search-forward",
+    "history-search-backward": "history-prefix-search-backward",
+    "history-search-forward": "history-prefix-search-forward",
+    "history-incremental-search-backward": "history-pager",
+    "clear-screen": "clear-screen", "accept-line": "execute",
+    "delete-char": "delete-char", "backward-delete-char": "backward-delete-char",
+    "edit-command-line": "edit_command_buffer", "autosuggest-accept": "accept-autosuggestion",
+    "undo": "undo", "redo": "redo", "yank": "yank", "expand-or-complete": "complete"
+}
+
+// ^A -> \ca, ^[[A -> \e[A, \e stays
+fn zsh_key_to_fish(k) {
+    var out = ""
+    var i = 0
+    let cs = k.chars()
+    while i < len(cs) {
+        if cs[i] == "^" and i + 1 < len(cs) {
+            if cs[i + 1] == "[" {
+                out = out + "\\e"
+            } elif cs[i + 1] == "?" {
+                out = out + "\\x7f"
+            } else {
+                out = out + "\\c" + cs[i + 1].lower()
+            }
+            i += 2
+            continue
+        }
+        out = out + cs[i]
+        i += 1
+    }
+    return out
+}
+
+// zle -N widget [function]; zle -la; zle WIDGET runs it
+fn builtin_zle(argv) {
+    if len(argv) >= 3 and argv[1] == "-N" {
+        ZSH_WIDGETS[argv[2]] = len(argv) > 3 ? argv[3] : argv[2]
+        return 0
+    }
+    if len(argv) >= 2 and (argv[1] == "-la" or argv[1] == "-l") {
+        for w in keys(ZSH_WIDGETS).sort() {
+            outl(w)
+        }
+        return 0
+    }
+    if len(argv) >= 2 and argv[1] == "-N" {
+        return 0
+    }
+    if len(argv) >= 2 and not argv[1].starts_with("-") {
+        let f = ZSH_WIDGETS[argv[1]]
+        if f != null and f in FUNCS {
+            return run_argv([f] + argv[2:], [])
+        }
+    }
+    return 0
+}
+
+// print [-n] [-r] [-l] [-N] [-P] [-u N] [-c] args
+fn builtin_print(argv) {
+    var newline = true
+    var raw = false
+    var lines = false
+    var nul = false
+    var prompt = false
+    var to_err = false
+    var i = 1
+    while i < len(argv) and argv[i].starts_with("-") and len(argv[i]) > 1 {
+        let a = argv[i]
+        if a == "--" or a == "-" {
+            i += 1
+            break
+        }
+        var ok = true
+        for c in a[1:].chars() {
+            if c == "n" {
+                newline = false
+            } elif c == "r" or c == "R" {
+                raw = true
+            } elif c == "l" {
+                lines = true
+            } elif c == "N" {
+                nul = true
+            } elif c == "P" {
+                prompt = true
+            } elif c == "e" {
+                raw = false
+            } elif c == "u" {
+                to_err = i + 1 < len(argv) and argv[i + 1] == "2"
+                i += 1
+                break
+            } elif c in ["c", "C", "o", "O", "i", "m", "s", "z", "D", "b", "a"] {
+                continue
+            } else {
+                ok = false
+            }
+        }
+        if not ok {
+            break
+        }
+        i += 1
+    }
+    var words = argv[i:]
+    if not raw {
+        words = [echo_escapes(w) for w in words]
+    }
+    if prompt {
+        words = [zsh_prompt_expand(w) for w in words]
+    }
+    let sep = nul ? "\u{0}" : (lines ? "\n" : " ")
+    var text = join(words, sep)
+    if newline or lines {
+        text = text + (nul ? "\u{0}" : "\n")
+    }
+    if to_err {
+        os.ewrite(text)
+    } else {
+        out(text)
+    }
+    return 0
+}
+
+// a subset of zsh prompt escapes: %n %m %M %~ %/ %d %c %# %? %F{c} %f %B %b %U %u %%
+fn zsh_prompt_expand(s) {
+    var out = ""
+    let cs = s.chars()
+    var i = 0
+    while i < len(cs) {
+        if cs[i] != "%" or i + 1 >= len(cs) {
+            out = out + cs[i]
+            i += 1
+            continue
+        }
+        let c = cs[i + 1]
+        i += 2
+        if c == "n" {
+            out = out + (os.getenv("USER") ?? "")
+        } elif c == "m" {
+            out = out + os.hostname().split(".")[0]
+        } elif c == "M" {
+            out = out + os.hostname()
+        } elif c == "~" {
+            out = out + tilde(os.cwd())
+        } elif c == "/" or c == "d" {
+            out = out + os.cwd()
+        } elif c == "c" or c == "." or c == "1" {
+            out = out + zsh_modify1(tilde(os.cwd()), "t")
+        } elif c == "N" or c == "x" {
+            out = out + (c == "N" and len(FN_STACK) > 0 ? FN_STACK[-1] : current_file())
+        } elif c == "#" {
+            out = out + (os.is_root() ? "#" : "%")
+        } elif c == "?" {
+            out = out + str(STATUS)
+        } elif c == "%" {
+            out = out + "%"
+        } elif c == "B" {
+            out = out + "\e[1m"
+        } elif c == "b" {
+            out = out + "\e[22m"
+        } elif c == "U" {
+            out = out + "\e[4m"
+        } elif c == "u" {
+            out = out + "\e[24m"
+        } elif c == "f" {
+            out = out + "\e[39m"
+        } elif c == "k" {
+            out = out + "\e[49m"
+        } elif (c == "F" or c == "K") and i < len(cs) and cs[i] == "{" {
+            var k = i + 1
+            while k < len(cs) and cs[k] != "}" {
+                k += 1
+            }
+            let col = join(cs[i + 1:k], "")
+            out = out + zsh_color(col, c == "K")
+            i = k + 1
+        } elif c == "D" and i < len(cs) and cs[i] == "{" {
+            var k = i + 1
+            while k < len(cs) and cs[k] != "}" {
+                k += 1
+            }
+            out = out + capture_cmd("date +" + shell_quote(join(cs[i + 1:k], "")))
+            i = k + 1
+        } elif c == "T" or c == "*" {
+            out = out + capture_cmd(c == "T" ? "date +%H:%M" : "date +%H:%M:%S")
+        } else {
+            out = out + "%" + c
+        }
+    }
+    return out
+}
+
+const ZSH_COLORS = {"black": 0, "red": 1, "green": 2, "yellow": 3, "blue": 4, "magenta": 5, "cyan": 6, "white": 7}
+
+fn zsh_color(c, bg) {
+    let base = bg ? 48 : 38
+    if c in ZSH_COLORS {
+        return "\e[" + str(base - 8 + ZSH_COLORS[c]) + "m"
+    }
+    if c.starts_with("#") and len(c) == 7 {
+        return "\e[${base};2;${hex_val(c[1:3])};${hex_val(c[3:5])};${hex_val(c[5:7])}m"
+    }
+    try {
+        return "\e[${base};5;${int(c)}m"
+    } catch e {
+        return ""
+    }
+}
+
+// whence [-v] [-p] [-w] [-a] names
+fn builtin_whence(argv) {
+    var verbose = argv[0] == "where"
+    var path_only = false
+    var word = false
+    var all = argv[0] == "where"
+    var names = []
+    for a in argv[1:] {
+        if a.starts_with("-") and len(a) > 1 {
+            for c in a[1:].chars() {
+                if c == "v" or c == "c" {
+                    verbose = true
+                } elif c == "p" {
+                    path_only = true
+                } elif c == "w" {
+                    word = true
+                } elif c == "a" {
+                    all = true
+                }
+            }
+            continue
+        }
+        names.push(a)
+    }
+    var st = 0
+    for n in names {
+        var found = false
+        if not path_only {
+            if n in ALIASES {
+                outl(word ? n + ": alias" : (verbose ? n + " is an alias for " + ALIASES[n] : ALIASES[n]))
+                found = true
+            }
+            if (not found or all) and n in FUNCS {
+                outl(word ? n + ": function" : (verbose ? n + " is a shell function" : n))
+                found = true
+            }
+            if (not found or all) and n in BUILTINS {
+                outl(word ? n + ": builtin" : (verbose ? n + " is a shell builtin" : n))
+                found = true
+            }
+        }
+        if not found or all {
+            for d in path_list() {
+                let p = d + "/" + n
+                let s = os.stat(p)
+                if s != null and not s.dir and os.access(p, "x") {
+                    outl(word ? n + ": command" : (verbose ? n + " is " + p : p))
+                    found = true
+                    if not all {
+                        break
+                    }
+                }
+            }
+        }
+        if not found {
+            if verbose {
+                outl(n + " not found")
+            }
+            st = 1
+        }
+    }
+    return st
+}
+
+// add-zsh-hook [-d] HOOK FUNCTION
+fn builtin_add_zsh_hook(argv) {
+    var del = false
+    var args = []
+    for a in argv[1:] {
+        if a == "-d" or a == "-D" {
+            del = true
+        } elif not a.starts_with("-") {
+            args.push(a)
+        }
+    }
+    if len(args) < 2 {
+        err("add-zsh-hook: usage: add-zsh-hook [-d] hook function")
+        return 1
+    }
+    let name = args[0] + "_functions"
+    var cur = var_lookup(name) ?? []
+    cur = [x for x in cur if x != args[1]]
+    if not del {
+        cur.push(args[1])
+    }
+    var_set(name, cur, "global")
+    return 0
+}
+
+// run zsh hook functions: precmd, preexec, chpwd, zshexit, periodic
+fn zsh_hook(name, args = []) {
+    var fns = []
+    if name in FUNCS {
+        fns.push(name)
+    }
+    for f in var_lookup(name + "_functions") ?? [] {
+        if f in FUNCS and not (f in fns) {
+            fns.push(f)
+        }
+    }
+    if len(fns) == 0 {
+        return
+    }
+    let saved = STATUS
+    for f in fns {
+        try {
+            run_argv([f] + args, [])
+        } catch e {
+        }
+    }
+    STATUS = saved
+}
+
+fn builtin_zsh_stub(argv) {
+    return 0
+}
+
+// noglob CMD ARGS: the args were expanded already, so this just runs CMD
+fn builtin_noglob(argv) {
+    if len(argv) < 2 {
+        return 0
+    }
+    return run_argv(argv[1:], [])
+}
+
+fn builtin_rehash(argv) {
+    return 0
+}
+
+// repeat N: handled by the parser; here for `repeat N CMD` on one line
+fn builtin_repeat(argv) {
+    if len(argv) < 3 {
+        err("repeat: usage: repeat N command")
+        return 2
+    }
+    var n = 0
+    try {
+        n = int(arith_eval(argv[1]))
+    } catch e {
+        err("repeat: ${argv[1]}: not a number")
+        return 2
+    }
+    var st = 0
+    for i in 0..n {
+        st = run_argv(argv[2:], [])
+    }
+    return st
+}
+
+fn builtin_zmodload(argv) {
+    return 0
+}
+
+// ---------- plugins ----------
+
+fn zsh_plugin_dirs(name) {
+    var dirs = [os.home() + "/.zsh/plugins/" + name, os.home() + "/.config/zsh/plugins/" + name,
+                os.home() + "/.local/share/zsh/plugins/" + name, "/usr/share/zsh/plugins/" + name]
+    let custom = os.getenv("ZSH_CUSTOM") ?? var_get1("ZSH_CUSTOM")
+    if custom != null and custom != "" {
+        dirs.push(custom + "/plugins/" + name)
+    }
+    var omz = os.getenv("ZSH") ?? var_get1("ZSH")
+    if omz == null or omz == "" {
+        omz = os.home() + "/.oh-my-zsh"
+    }
+    dirs.push(omz + "/custom/plugins/" + name)
+    dirs.push(omz + "/plugins/" + name)
+    return dirs
+}
+
+fn zsh_plugin_file(name) {
+    if name.index_of("/") >= 0 and os.stat(name) != null and not os.stat(name).dir {
+        return name
+    }
+    let base = name[last_index(name, "/") + 1:]
+    for d in zsh_plugin_dirs(name.index_of("/") >= 0 ? base : name) + (name.index_of("/") >= 0 ? [name] : []) {
+        for f in [base + ".plugin.zsh", base + ".zsh", "init.zsh", base + ".zsh-theme"] {
+            if os.stat(d + "/" + f) != null {
+                return d + "/" + f
+            }
+        }
+    }
+    return null
+}
+
+fn load_zsh_plugin(name) {
+    let f = zsh_plugin_file(name)
+    if f == null {
+        err("spire: zsh plugin ${name} not found")
+        return 1
+    }
+    let d = f[:last_index(f, "/")]
+    var fp = var_lookup("fpath") ?? []
+    if not (d in fp) {
+        fp.push(d)
+        if os.stat(d + "/functions") != null and not (d + "/functions" in fp) {
+            fp.push(d + "/functions")
+        }
+        var_set("fpath", fp, "global")
+    }
+    let text = os.read_file(f)
+    if text == null {
+        return 1
+    }
+    let saved = var_lookup("argv")
+    let saved0 = var_lookup("0")
+    var_set("argv", [])
+    var_set("0", [f], "global")
+    let st = zsh_run_text(text, f)
+    var_set("argv", saved ?? [])
+    if saved0 == null {
+        var_erase("0")
+    } else {
+        var_set("0", saved0, "global")
+    }
+    return st
+}
+
+fn load_zsh_plugins() {
+    for p in var_lookup("spire_zsh_plugins") ?? [] {
+        try {
+            load_zsh_plugin(p)
+        } catch e {
+            err("spire: zsh plugin ${p}: ${e}")
+        }
+    }
+}
+
+// spire-zsh-plugin NAME...: load now (spire_zsh_plugins loads at startup)
+fn builtin_zsh_plugin(argv) {
+    if len(argv) == 1 {
+        for p in var_lookup("spire_zsh_plugins") ?? [] {
+            let f = zsh_plugin_file(p)
+            outl(p + "  " + (f == null ? "(not found)" : tilde(f)))
+        }
+        return 0
+    }
+    var st = 0
+    for p in argv[1:] {
+        if load_zsh_plugin(p) != 0 {
+            st = 1
+        }
+    }
+    return st
+}
+
+// zsh ties $path (an array) to $PATH
+var PATH_TYING = false
+
+fn zsh_tie_path(name) {
+    // only zsh code sees the tie, so a fish `set path ...` stays ordinary
+    if PATH_TYING or not ZSH_MODE {
+        return
+    }
+    PATH_TYING = true
+    try {
+        if name == "path" {
+            set_path_list(var_lookup("path") ?? [])
+        } else {
+            var_set("path", path_list(), "global")
+        }
+    } catch e {
+    }
+    PATH_TYING = false
+}
+
+fn zsh_enter() {
+    PATH_TYING = true
+    var_set("path", path_list(), "global")
+    PATH_TYING = false
+    if var_lookup("fpath") == null {
+        var fp = []
+        for d in [os.home() + "/.zsh/functions", "/usr/share/zsh/site-functions", "/usr/local/share/zsh/site-functions"] {
+            if os.stat(d) != null {
+                fp.push(d)
+            }
+        }
+        var_set("fpath", fp, "global")
+    }
+    if var_lookup("ZSH_VERSION") == null {
+        var_set("ZSH_VERSION", ["5.9"], "global")
+    }
+}
+
+fn builtin_is_at_least(argv) {
+    if len(argv) < 2 {
+        return 2
+    }
+    let have = version_parts(len(argv) > 2 ? argv[2] : "5.9")
+    let want = version_parts(argv[1])
+    for i in 0..max(len(have), len(want)) {
+        let a = i < len(have) ? have[i] : 0
+        let b = i < len(want) ? want[i] : 0
+        if a != b {
+            return a > b ? 0 : 1
+        }
+    }
+    return 0
+}
+
+// alias -s: `file.txt` alone runs the suffix's command on it
+fn zsh_suffix_alias(argv) {
+    if len(ZSH_SALIASES) == 0 {
+        return null
+    }
+    let dot = last_index(argv[0], ".")
+    if dot < 0 {
+        return null
+    }
+    let cmd = ZSH_SALIASES[argv[0][dot + 1:]]
+    if cmd == null or os.stat(argv[0]) == null {
+        return null
+    }
+    return zsh_words(cmd) + argv
+}
+
+// $1, $@ and named parameters
+fn zsh_param(name) {
+    if is_digits(name) {
+        return positional(name)
+    }
+    if name == "@" or name == "*" {
+        return var_lookup("argv") ?? []
+    }
+    return brace_var(name)
+}
+
+// zsh (a|b) alternation in a glob: each choice globbed, results merged and sorted
+fn zsh_alt_glob(pat) {
+    let a = pat.index_of("(")
+    if a < 0 or pat.index_of("|") < 0 {
+        return os.glob(pat) ?? []
+    }
+    var depth = 0
+    var b = -1
+    for i in a..len(pat) {
+        if pat[i] == "(" {
+            depth += 1
+        } elif pat[i] == ")" {
+            depth -= 1
+            if depth == 0 {
+                b = i
+                break
+            }
+        }
+    }
+    if b < 0 {
+        return os.glob(pat) ?? []
+    }
+    var seen = {}
+    var out = []
+    for choice in pat[a + 1:b].split("|") {
+        for m in zsh_alt_glob(pat[:a] + choice + pat[b + 1:]) {
+            if not (m in seen) {
+                seen[m] = true
+                out.push(m)
+            }
+        }
+    }
+    return out.sort()
+}

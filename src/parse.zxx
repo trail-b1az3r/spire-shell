@@ -182,6 +182,15 @@ fn parse_command() {
         if w == "for" {
             return parse_for()
         }
+        if w == "foreach" {
+            return parse_foreach()
+        }
+        if w == "repeat" and P.pos + 1 < len(P.toks) and P.toks[P.pos + 1].t == "w" {
+            let r = parse_repeat()
+            if r != null or P.err != null or P.incomplete {
+                return r
+            }
+        }
         if w == "select" {
             let f = parse_for()
             if f != null {
@@ -201,7 +210,13 @@ fn parse_command() {
         if w == "begin" or w == "{" {
             advance()
             let closer = w == "begin" ? "end" : "}"
+            if closer == "}" {
+                BRACE_DEPTH += 1
+            }
             let body = parse_list([closer])
+            if closer == "}" {
+                BRACE_DEPTH -= 1
+            }
             if body == null or not expect_w(closer) {
                 return null
             }
@@ -277,6 +292,9 @@ fn is_assignment(w) {
     if eq < 1 {
         return false
     }
+    if eq == 1 and w[0] == "0" and ZSH_MODE {
+        return true // zsh: 0=${(%):-%N}
+    }
     var name = w[:eq]
     if name.ends_with("+") {
         name = name[:-1]
@@ -300,6 +318,9 @@ fn parse_simple() {
     loop {
         let t = tok()
         if t.t == "w" {
+            if t.v == "}" and ZSH_MODE and BRACE_DEPTH > 0 and len(words) > 0 {
+                break // zsh: { cmd args } closes without a ';'
+            }
             if len(words) == 0 and is_assignment(t.v) {
                 assigns.push(t.v)
             } else {
@@ -457,7 +478,13 @@ fn parse_for() {
         return with_redirs({k: "arith_for", init: parts[0], cond: parts[1], step: parts[2], body: body})
     }
     var items = []
-    if is_w("in") {
+    var zsh_list = false
+    if tok().t == "w" and tok().v.starts_with("(") and tok().v.ends_with(")") and not tok().v.starts_with("((") {
+        // zsh: for x (a b c) ...
+        items = zsh_words(tok().v[1:-1])
+        advance()
+        zsh_list = true
+    } elif is_w("in") {
         advance()
         while tok().t == "w" {
             items.push(tok().v)
@@ -466,15 +493,8 @@ fn parse_for() {
     } else {
         items.push("\"\$@\"")
     }
-    skip_seps()
-    var bash = false
-    if is_w("do") {
-        advance()
-        bash = true
-    }
-    let closer = bash ? "done" : "end"
-    let body = parse_list([closer])
-    if body == null or not expect_w(closer) {
+    let body = parse_loop_body(zsh_list)
+    if body == null {
         return null
     }
     return with_redirs({k: "loop_for", name: name, items: items, body: body})
@@ -541,8 +561,12 @@ fn parse_function() {
     if is_w("{") {
         advance()
         closer = "}"
+        BRACE_DEPTH += 1
     }
     let body = parse_list([closer])
+    if closer == "}" {
+        BRACE_DEPTH -= 1
+    }
     if body == null or not expect_w(closer) {
         return null
     }
@@ -563,7 +587,9 @@ fn parse_paren_function(name) {
     if not expect_w("{") {
         return null
     }
+    BRACE_DEPTH += 1
     let body = parse_list(["}"])
+    BRACE_DEPTH -= 1
     if body == null or not expect_w("}") {
         return null
     }
@@ -735,11 +761,14 @@ fn parse_program_nested(src) {
 // -> {status: "ok" | "incomplete" | "error" | "empty", node, err}
 fn parse_program(src) {
     let lx = lex(src)
-    P = {toks: lx.toks, pos: 0, err: null, incomplete: false, src: src}
+    P = {toks: galias_tokens(lx.toks), pos: 0, err: null, incomplete: false, src: src}
     if len(lx.toks) == 0 {
         return {status: lx.open ? "incomplete" : "empty", node: null, err: null}
     }
+    let depth = BRACE_DEPTH
+    BRACE_DEPTH = 0
     let node = parse_list([])
+    BRACE_DEPTH = depth
     if lx.open or P.incomplete {
         return {status: "incomplete", node: null, err: null}
     }
@@ -747,4 +776,100 @@ fn parse_program(src) {
         return {status: "error", node: null, err: P.err ?? "syntax error"}
     }
     return {status: "ok", node: node, err: null}
+}
+
+// a loop's body: do ... done, { ... }, fish's ... end, or (zsh) one command
+fn parse_loop_body(short_ok) {
+    if short_ok and not is_op(";") and not is_op("\n") and not is_w("do") and not is_w("{") {
+        let one = parse_and_or()
+        return one == null ? null : {k: "seq", body: [one]}
+    }
+    skip_seps()
+    var closer = "end"
+    if is_w("do") {
+        advance()
+        closer = "done"
+    } elif is_w("{") {
+        advance()
+        closer = "}"
+    }
+    if closer == "}" {
+        BRACE_DEPTH += 1
+    }
+    let body = parse_list([closer])
+    if closer == "}" {
+        BRACE_DEPTH -= 1
+    }
+    if body == null or not expect_w(closer) {
+        return null
+    }
+    return body
+}
+
+var BRACE_DEPTH = 0
+
+fn zsh_words(text) {
+    let lx = lex(text)
+    return [t.v for t in lx.toks if t.t == "w"]
+}
+
+var REPEAT_N = 0
+
+// zsh: repeat N do ... done / repeat N { ... } / repeat N cmd
+fn parse_repeat() {
+    advance() // repeat
+    let count = tok().v
+    advance()
+    REPEAT_N += 1
+    let v = "__spire_repeat_" + str(REPEAT_N)
+    let body = parse_loop_body(true)
+    if body == null {
+        return null
+    }
+    return with_redirs({k: "arith_for", init: v + "=0", cond: v + "<(" + count + ")", step: v + "++", body: body})
+}
+
+// zsh: foreach x (a b c) ... end
+fn parse_foreach() {
+    advance()
+    if tok().t != "w" {
+        return fail("expected a variable name after 'foreach'")
+    }
+    let name = tok().v
+    advance()
+    var items = []
+    if tok().t == "w" and tok().v.starts_with("(") and tok().v.ends_with(")") {
+        items = zsh_words(tok().v[1:-1])
+        advance()
+    } else {
+        while tok().t == "w" {
+            items.push(tok().v)
+            advance()
+        }
+    }
+    let body = parse_loop_body(false)
+    if body == null {
+        return null
+    }
+    return with_redirs({k: "loop_for", name: name, items: items, body: body})
+}
+
+// zsh global aliases (alias -g) are swapped in before parsing, so `| grep` works
+fn galias_tokens(toks) {
+    if len(ZSH_GALIASES) == 0 {
+        return toks
+    }
+    var out = []
+    for t in toks {
+        if t.t == "w" and t.v in ZSH_GALIASES {
+            for x in lex(ZSH_GALIASES[t.v]).toks {
+                x.s = t.s
+                x.e = t.e
+                out.push(x)
+            }
+        } else {
+            out.push(t)
+        }
+    }
+    return out
 }

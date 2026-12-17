@@ -331,6 +331,48 @@ fn builtin_alias(argv) {
         }
         return 0
     }
+    // zsh: alias -g (anywhere on the line), alias -s (open by suffix)
+    var kind = ""
+    var args = argv[1:]
+    while len(args) > 0 and args[0] in ["-g", "-s", "-r", "-L", "--"] {
+        if args[0] == "-g" or args[0] == "-s" {
+            kind = args[0]
+        }
+        args = args[1:]
+    }
+    if len(args) == 0 {
+        let table = kind == "-g" ? ZSH_GALIASES : kind == "-s" ? ZSH_SALIASES : ALIASES
+        for (k, v) in items(table) {
+            outl("alias ${kind == "" ? "" : kind + " "}${k}='${v}'")
+        }
+        return 0
+    }
+    if len(args) > 1 and args[0].index_of("=") > 0 and args[1].index_of("=") > 0 {
+        // alias a=x b=y
+        var st = 0
+        for a in args {
+            if builtin_alias(["alias"] + (kind == "" ? [] : [kind]) + [a]) != 0 {
+                st = 1
+            }
+        }
+        return st
+    }
+    if kind != "" {
+        let eqk = args[0].index_of("=")
+        if eqk <= 0 {
+            return 1
+        }
+        if kind == "-g" {
+            ZSH_GALIASES[args[0][:eqk]] = args[0][eqk + 1:]
+        } else {
+            ZSH_SALIASES[args[0][:eqk]] = args[0][eqk + 1:]
+        }
+        return 0
+    }
+    return builtin_alias_plain(["alias"] + args)
+}
+
+fn builtin_alias_plain(argv) {
     // fish: alias NAME 'cmd ...'   bash: alias NAME='cmd ...'
     var name = argv[1]
     var value = len(argv) > 2 ? join(argv[2:], " ") : null
@@ -399,11 +441,19 @@ fn builtin_source(argv) {
     var_set("argv", argv[2:])
     let split = BASH_SPLIT
     let mode = BASH_MODE
-    BASH_SPLIT = is_bash_script(argv[1], text) or (split and not argv[1].ends_with(".fish"))
-    BASH_MODE = BASH_SPLIT
-    let st = run_source(text, argv[1])
+    let zmode = ZSH_MODE
+    var st = 0
+    if is_zsh_script(argv[1], text) or (zmode and not argv[1].ends_with(".fish") and not argv[1].ends_with(".sh")) {
+        st = zsh_run_text(text, argv[1])
+    } else {
+        BASH_SPLIT = is_bash_script(argv[1], text) or (split and not argv[1].ends_with(".fish"))
+        BASH_MODE = BASH_SPLIT
+        ZSH_MODE = false
+        st = run_source(text, argv[1])
+    }
     BASH_SPLIT = split
     BASH_MODE = mode
+    ZSH_MODE = zmode
     var_set("argv", saved ?? [])
     cleanup_psub(argv[1])
     return st
@@ -559,6 +609,16 @@ fn builtin_status(argv) {
     let sub = len(argv) > 1 ? argv[1].replace("--", "") : ""
     if sub == "is-interactive" {
         return INTERACTIVE ? 0 : 1
+    }
+    if sub == "filename" or sub == "current-filename" or sub == "-f" {
+        let f = current_file()
+        outl(f == "" ? "Standard input" : (f.starts_with("/") ? f : normalize_path(os.cwd() + "/" + f)))
+        return 0
+    }
+    if sub == "dirname" or sub == "current-dirname" {
+        let f = current_file()
+        outl(f == "" ? "." : zsh_modify1(f.starts_with("/") ? f : normalize_path(os.cwd() + "/" + f), "h"))
+        return 0
     }
     if sub == "is-login" {
         return LOGIN ? 0 : 1
@@ -1134,6 +1194,9 @@ fn run_pending_traps() {
 }
 
 fn shell_exit(code) {
+    if INTERACTIVE {
+        zsh_hook("zshexit")
+    }
     run_trap("EXIT")
     cleanup_all_psub()
     raw_mode(false)
@@ -1545,6 +1608,27 @@ const BUILTINS = {
     "spit": builtin_spit,
     "spire-colors": builtin_spire_colors,
     "spire-colors-apply": builtin_spire_colors_apply,
+    "print": builtin_print,
+    "whence": builtin_whence,
+    "where": builtin_whence,
+    "setopt": builtin_setopt,
+    "unsetopt": builtin_setopt,
+    "emulate": builtin_emulate,
+    "autoload": builtin_autoload,
+    "zstyle": builtin_zstyle,
+    "bindkey": builtin_bindkey,
+    "zle": builtin_zle,
+    "zmodload": builtin_zmodload,
+    "compdef": builtin_zsh_stub,
+    "compinit": builtin_zsh_stub,
+    "bashcompinit": builtin_zsh_stub,
+    "promptinit": builtin_zsh_stub,
+    "add-zsh-hook": builtin_add_zsh_hook,
+    "rehash": builtin_rehash,
+    "noglob": builtin_noglob,
+    "repeat": builtin_repeat,
+    "is-at-least": builtin_is_at_least,
+    "spire-zsh-plugin": builtin_zsh_plugin,
     "return": builtin_return,
     "exit": builtin_exit,
     "break": builtin_break,

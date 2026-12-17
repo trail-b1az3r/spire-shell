@@ -137,6 +137,9 @@ fn var_set(name0, vals0, scope = "auto") {
         } elif ATTRS[name].u ?? false {
             vals = [x.upper() for x in vals]
         }
+        if ATTRS[name].U ?? false {
+            vals = unique_list(vals)
+        }
     }
     if scope == "local" and len(SCOPES) > 0 {
         SCOPES[-1][name] = vals
@@ -228,4 +231,16 @@ fn last_index(s, sub) {
         i -= 1
     }
     return -1
+}
+
+fn unique_list(vals) {
+    var seen = {}
+    var out = []
+    for x in vals {
+        if not (x in seen) {
+            seen[x] = true
+            out.push(x)
+        }
+    }
+    return out
 }

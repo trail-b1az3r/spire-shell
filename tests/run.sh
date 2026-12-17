@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.." || exit 2
 home="$(mktemp -d)"
 trap 'rm -rf "$home"' EXIT
 pass=0; fail=0
-for t in tests/*.sh tests/*.fish; do
+for t in tests/*.sh tests/*.fish tests/*.zsh; do
     case "$t" in tests/run.sh|tests/run-compat.sh) continue ;; esac
     exp="${t%.*}.expected"
     out="$(cd /tmp && HOME="$home" sh "$OLDPWD/spire" "$OLDPWD/$t" 2>&1)"

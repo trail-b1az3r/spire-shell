@@ -1109,11 +1109,12 @@ fn spire_help() {
     outl("  spit                   \$PATH as a table; spit -U DIR (you), -g DIR (everyone)")
     outl("  spire-history          history; --tail N, -f, -s TEXT, --stats, -d N")
     outl("  spire-colors [PRESET]  same as spire -CC")
+    outl("  spire-zsh-plugin [NAME]  list or load zsh plugins (set spire_zsh_plugins)")
     outl("  spire-update           update Spire")
     outl("")
     outl(accent("fish and bash/zsh", 3))
     outl("  Your ~/.config/fish config, functions and completions load as in fish.")
-    outl("  bash and zsh syntax work too: [[ ]], \$(( )), arrays, \${(U)x}, setopt, autoload.")
+    outl("  bash and zsh syntax work too: [[ ]], \$(( )), arrays, \${(U)x}, \${f:t}, *(.), setopt, autoload.")
     return 0
 }
 

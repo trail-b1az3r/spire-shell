@@ -30,3 +30,5 @@ f() { local -i c=2; c+=3; echo $c; }; f
 unset "m[plum]"; declare -p m
 echo "${undefined:-fallback} ${nested:-${s}}"
 printf -v padded '%03d' 7; echo $padded
+f() { echo "${1:-you} ${1} ${2:-none} ${#1}"; }
+f bob
