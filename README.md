@@ -1,13 +1,17 @@
 warning this is ai generated
 
-# spire — Zsharpend edition (branch `z#nd`)
+# spire
 
-**S**yntax-**P**olyglot **I**nteractive **R**untime **E**nvironment, rewritten in
-[Zsharpend](https://github.com/trail-b1az3r/z-nd) (`.zxx`). The C version of
-spire lives on the other branches of this repository (`main`, and the newest on
-`claude/sleepy-shannon-ggm7uu`); this branch is the same
-shell as a Zsharpend program, run by Whetstone with the `os` script extender
-(the terminal, processes and files).
+**S**yntax-**P**olyglot **I**nteractive **R**untime **E**nvironment, written in
+[Zsharpend](https://github.com/trail-b1az3r/z-nd) (`.zxx`) and run by Whetstone
+with the `os` script extender (the terminal, processes and files).
+
+Spire supports only the newest Zsharpend: build Whetstone from the `main`
+branch of z-nd. `compile-spire.sh` stops with a message if your Whetstone is
+older than that.
+
+The old C version of spire is kept, no longer developed, on the
+[`legacy`](https://github.com/trail-b1az3r/spire-shell/tree/legacy) branch.
 
 ## Running it
 
@@ -69,8 +73,8 @@ and optionally runs it. This produces a `.wsb` bundle (not a standalone native b
 
 Versions are managed by **GitHub Actions**, not by running a local build script.
 
-- Every successful push to `z#nd` runs the validation build/tests, then automatically bumps the patch version in `VERSION`.
-- Go to **Actions → Spire version bump → Run workflow** to manually select **major**, **minor**, or **patch**. The workflow validates/builds/tests first, then commits the chosen version bump to `z#nd`.
+- Every successful push to `main` runs the validation build/tests, then automatically bumps the patch version in `VERSION`.
+- Go to **Actions → Spire version bump → Run workflow** to manually select **major**, **minor**, or **patch**. The workflow validates/builds/tests first, then commits the chosen version bump to `main`.
 - Major increments reset minor and patch to 0; minor increments reset patch to 0.
 - Version-only commits are excluded from automatic push triggers, preventing bump loops.
 

@@ -1,14 +1,14 @@
 #!/usr/bin/env sh
-# Upgrade the system installation to the latest z#nd branch and rebuild.
+# Upgrade the system installation to the latest main branch and rebuild.
 # Usage: sudo spire-upgrade [--force] [--check]
 #   --check   only say whether a newer version is out
 #   --force   rebuild even when the installed version is already the newest
 set -eu
 SPIRE_REPO="https://github.com/trail-b1az3r/spire-shell.git"
 WHT_REPO="https://github.com/trail-b1az3r/z-nd.git"
-BRANCH="z#nd"
+BRANCH="main"
 WHT_BRANCH="${SPIRE_WHETSTONE_BRANCH:-main}"
-VERSION_URL="https://raw.githubusercontent.com/trail-b1az3r/spire-shell/z%23nd/VERSION"
+VERSION_URL="https://raw.githubusercontent.com/trail-b1az3r/spire-shell/main/VERSION"
 force=0
 check=0
 for a in "$@"; do

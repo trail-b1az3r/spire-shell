@@ -1,7 +1,7 @@
 // Auto updater.
 //
 // Once a day, an interactive Spire looks up the newest version on the
-// z#nd branch in the background (curl or wget, at most 8 seconds, never
+// main branch in the background (curl or wget, at most 8 seconds, never
 // slowing the prompt). When a newer one is out, the next start says so,
 // or asks to install it.
 //
@@ -12,7 +12,7 @@
 // SPIRE_AUTO_UPDATE in the environment does the same. `spire-update`
 // installs the newest version now, `spire-update --check` only looks.
 
-let UPDATE_URL = "https://raw.githubusercontent.com/trail-b1az3r/spire-shell/z%23nd/VERSION"
+let UPDATE_URL = "https://raw.githubusercontent.com/trail-b1az3r/spire-shell/main/VERSION"
 let UPDATE_EVERY_S = 86400
 
 fn update_cache_dir() {
@@ -150,7 +150,7 @@ fn builtin_spire_update(argv) {
     let check = len(argv) > 1 and (argv[1] == "--check" or argv[1] == "-c")
     if len(argv) > 1 and (argv[1] == "-h" or argv[1] == "--help") {
         outl("Usage: spire-update [--check]")
-        outl("  Installs the newest Spire from the z#nd branch (asks for sudo).")
+        outl("  Installs the newest Spire from the main branch (asks for sudo).")
         outl("  --check   only look for a newer version")
         outl("Automatic checks: set -U spire_auto_update notify|ask|off")
         return 0

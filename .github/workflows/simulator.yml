@@ -3,7 +3,7 @@ name: Spire simulator
 on:
   push:
     branches:
-      - 'z#nd'
+      - 'main'
   workflow_dispatch:
 
 permissions:
@@ -18,7 +18,7 @@ jobs:
       - name: Checkout Spire
         uses: actions/checkout@v4
         with:
-          ref: z#nd
+          ref: main
 
       - name: Checkout Whetstone
         uses: actions/checkout@v4

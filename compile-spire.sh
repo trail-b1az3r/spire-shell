@@ -33,6 +33,10 @@ if [ -z "$WHT" ] && [ "$BUILD_WHETSTONE" -eq 1 ]; then
     echo "Set WHETSTONE=/path/to/whetstone or clone z-nd beside spire-shell." >&2
     exit 127
   fi
+  # Spire supports only the newest Zsharpend: bring the checkout up to date
+  if [ -d "$ZND_DIR/.git" ]; then
+    git -C "$ZND_DIR" pull --ff-only --quiet || echo "compile-spire: could not update $ZND_DIR; building it as it is" >&2
+  fi
   (cd "$ZND_DIR" && cargo build --release -p whetstone)
   WHT="$ZND_DIR/target/release/whetstone"
 fi
@@ -42,6 +46,20 @@ if [ -z "$WHT" ] || [ ! -x "$WHT" ]; then
   echo "Install/build Whetstone or set WHETSTONE=/path/to/whetstone." >&2
   echo "Optional: $0 --build-whetstone" >&2
   exit 127
+fi
+
+# Spire supports only the newest Zsharpend. An older Whetstone fails this
+# check on syntax that only the newest one has (`~~~` rounding, `^` powers).
+PROBE="$(mktemp -d)"
+trap 'rm -rf "$PROBE"' EXIT
+mkdir -p "$PROBE/src"
+printf '[project]\nname = "probe"\nentry = "src/main.zxx"\nhost = "standalone"\n' > "$PROBE/probe.wtf"
+printf 'fn Main() {\n    let x = ~~~(2 ^ 3 + 0.4)\n}\n' > "$PROBE/src/main.zxx"
+if ! "$WHT" check "$PROBE" >/dev/null 2>&1; then
+  echo "compile-spire: $WHT is too old. Spire needs the newest Zsharpend." >&2
+  echo "Rebuild Whetstone from the main branch of https://github.com/trail-b1az3r/z-nd" >&2
+  echo "(git pull, then cargo build --release -p whetstone), or run: $0 --build-whetstone" >&2
+  exit 1
 fi
 
 "$WHT" check "$PROJECT_DIR"

@@ -3,11 +3,11 @@ name: Z# Spire checks
 on:
   push:
     branches:
-      - 'z#nd'
+      - 'main'
       - 'fix/**'
   pull_request:
     branches:
-      - 'z#nd'
+      - 'main'
 
 jobs:
   compile-and-test:
