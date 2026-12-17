@@ -4,6 +4,8 @@ mode="${1:-}"
 # output with NAME.expected.  tests/run.sh --update rewrites the expected files.
 cd "$(dirname "$0")/.." || exit 2
 home="$(mktemp -d)"
+# runners set these, and they would point fish and Spire outside the test home
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
 trap 'rm -rf "$home"' EXIT
 pass=0; fail=0
 for t in tests/*.sh tests/*.fish tests/*.zsh; do
