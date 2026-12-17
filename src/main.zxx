@@ -23,6 +23,7 @@ import os
 #include "complete.zxx"
 #include "bind.zxx"
 #include "fishext.zxx"
+#include "spirex.zxx"
 
 var INTERACTIVE = false
 
@@ -123,7 +124,9 @@ fn repl() {
     }
     if not NO_CONFIG {
         load_fish_config()
+        load_spire_config()
     }
+    refresh_colors()
     for c in INIT_CMDS {
         run_source(c)
     }
@@ -208,9 +211,25 @@ fn Main() {
     var args = os.args()
     // fish's startup options
     var no_exec = false
-    while len(args) > 0 and args[0].starts_with("-") and args[0] != "-c" and args[0] != "-" {
+    while len(args) > 0 and args[0].starts_with("-") and args[0] != "-" {
         let a = args[0]
-        if a == "--" {
+        if a == "-c" and (len(args) == 1 or args[1] in ["lua", "jsonl", "fish", "zxx"] and len(args) == 2) {
+            // spire -c alone edits the config; spire -c CMD runs CMD
+            os.exit(edit_spire_config(len(args) == 2 ? args[1] : null))
+        }
+        if a == "-c" {
+            break
+        }
+        if a == "--config" {
+            os.exit(edit_spire_config(len(args) > 1 ? args[1] : null))
+        } elif a == "-CC" or a == "--colors" {
+            load_universal()
+            os.exit(spire_colors(args[1:]))
+        } elif a == "-D" or a == "--docs" {
+            os.exit(spire_docs())
+        } elif a == "--import-fish" {
+            os.exit(import_fish_config())
+        } elif a == "--" {
             args = args[1:]
             break
         } elif a == "-P" or a == "--private" {
@@ -238,8 +257,7 @@ fn Main() {
             outl("spire, version " + (installed_version() ?? "unknown"))
             os.exit(0)
         } elif a == "-h" or a == "--help" {
-            outl("Usage: spire [-P] [-l] [-N] [-n] [-C CMD] [-c CMD | FILE [ARGS...]]")
-            os.exit(0)
+            os.exit(spire_help())
         } else {
             err("${a}: unknown option")
             os.exit(2)
@@ -251,6 +269,7 @@ fn Main() {
     }
     if not NO_CONFIG {
         load_universal()
+        load_spit_paths()
     }
     if no_exec {
         let src = len(args) >= 2 and args[0] == "-c" ? args[1] : len(args) >= 1 ? (os.read_file(args[0]) ?? "") : os.read_all()
@@ -274,6 +293,7 @@ fn Main() {
         }
         var_set("argv", args[1:])
         BASH_SPLIT = is_bash_script(args[0], t)
+        BASH_MODE = BASH_SPLIT
         let st = run_source(t, args[0])
         shell_exit(FLAGS.exit ? FLAGS.code : st)
     }

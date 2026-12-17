@@ -70,6 +70,7 @@ fn brace_expand(w) {
     return [w]
 }
 
+var BASH_MODE = false      // running a bash or zsh script (stays on inside quotes)
 var BASH_SPLIT = false     // bash word splitting of unquoted expansions (bash scripts)
 
 // bash field splitting on $IFS: whitespace runs separate, other IFS
@@ -274,7 +275,7 @@ fn read_var(cs, i) {
         return null
     }
     let name = join(cs[i:j], "")
-    var vals = var_lookup(name) ?? []
+    var vals = path_join_bash(name, var_lookup(name) ?? [])
     // fish list index: $list[1], $list[-1], $list[2..3]
     if j < len(cs) and cs[j] == "[" {
         var k = j + 1
@@ -391,7 +392,7 @@ fn brace_var(inner) {
     }
     let name = inner[:j]
     var op = inner[j:]
-    var v = name == "@" or name == "*" ? (var_lookup("argv") ?? []) : (var_lookup(name) ?? [])
+    var v = name == "@" or name == "*" ? (var_lookup("argv") ?? []) : path_join_bash(name, var_lookup(name) ?? [])
     if op.starts_with("[") and op.index_of("]") > 0 {
         // bash arrays: ${arr[@]} every element, ${arr[i]} one (from 0)
         let close = op.index_of("]")
@@ -835,4 +836,12 @@ fn close_procsubs() {
         os.close(fd)
     }
     PROCSUB_FDS = []
+}
+
+// bash and zsh see PATH-style lists as one ':'-joined word
+fn path_join_bash(name, vals) {
+    if BASH_MODE and len(vals) > 1 and name.ends_with("PATH") {
+        return [join(vals, ":")]
+    }
+    return vals
 }

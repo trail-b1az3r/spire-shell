@@ -92,14 +92,15 @@ fn suggest(name) {
 // ---------------------------------------------------------------- highlight
 
 // fish's default theme
-const C_ERROR = "\e[91m"
-const C_PARAM = "\e[36m"
-const C_QUOTE = "\e[33m"
-const C_VAR = "\e[96m"
-const C_END = "\e[32m"
-const C_REDIR = "\e[1;36m"
-const C_COMMENT = "\e[31m"
-const C_SUGGEST = "\e[90m"
+var C_ERROR = "\e[91m"
+var C_PARAM = "\e[36m"
+var C_QUOTE = "\e[33m"
+var C_VAR = "\e[96m"
+var C_END = "\e[32m"
+var C_REDIR = "\e[1;36m"
+var C_COMMENT = "\e[31m"
+var C_SUGGEST = "\e[90m"
+var C_COMMAND = ""
 const RESET = "\e[0m"
 
 fn highlight(line) {
@@ -178,7 +179,7 @@ fn highlight(line) {
                 o = o + color_word(w, "")
                 cmd_pos = false
             } else {
-                o = o + (command_known(w) ? w : C_ERROR + w + RESET)
+                o = o + (command_known(w) ? (C_COMMAND == "" ? w : C_COMMAND + w + RESET) : C_ERROR + w + RESET)
                 cmd_pos = false
             }
         } else {

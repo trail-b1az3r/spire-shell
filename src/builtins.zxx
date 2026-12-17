@@ -398,9 +398,12 @@ fn builtin_source(argv) {
     let saved = var_lookup("argv")
     var_set("argv", argv[2:])
     let split = BASH_SPLIT
+    let mode = BASH_MODE
     BASH_SPLIT = is_bash_script(argv[1], text) or (split and not argv[1].ends_with(".fish"))
+    BASH_MODE = BASH_SPLIT
     let st = run_source(text, argv[1])
     BASH_SPLIT = split
+    BASH_MODE = mode
     var_set("argv", saved ?? [])
     cleanup_psub(argv[1])
     return st
@@ -1538,6 +1541,10 @@ const BUILTINS = {
     "open": builtin_open,
     "suspend": builtin_suspend,
     "fish_opt": builtin_fish_opt,
+    "spire-history": builtin_spire_history,
+    "spit": builtin_spit,
+    "spire-colors": builtin_spire_colors,
+    "spire-colors-apply": builtin_spire_colors_apply,
     "return": builtin_return,
     "exit": builtin_exit,
     "break": builtin_break,

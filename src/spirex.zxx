@@ -1,0 +1,1144 @@
+// spirex.zxx - Spire's own features: spire-history, spit (the path
+// interface), color presets, the startup flags and the mixed config
+// (Lua, JSONL, fish, then Zsharpend) in ~/.config/spire.
+
+// ---- small helpers ----
+
+fn spire_config_dir() {
+    let x = os.getenv("XDG_CONFIG_HOME")
+    return (x != null and x != "" ? x : os.home() + "/.config") + "/spire"
+}
+
+fn spire_lib_dir() {
+    let f = os.getenv("SPIRE_VERSION_FILE")
+    if f != null and f != "" and f.index_of("/") >= 0 {
+        return f[:last_index(f, "/")]
+    }
+    return "/usr/local/lib/spire-shell"
+}
+
+fn tty_out() {
+    return len(OUTBUF) == 0 and os.isatty(1)
+}
+
+fn file_lines(path) {
+    let t = os.read_file(path)
+    return t == null ? [] : [l for l in t.split("\n") if l.trim() != ""]
+}
+
+// ---- JSON (enough for config lines) ----
+
+var JS = {cs: [], i: 0}
+
+fn json_parse(text) {
+    JS = {cs: text.chars(), i: 0}
+    let v = json_value()
+    json_ws()
+    if JS.i < len(JS.cs) {
+        throw "unexpected text after the value"
+    }
+    return v
+}
+
+fn json_ws() {
+    while JS.i < len(JS.cs) and JS.cs[JS.i] in [" ", "\t", "\n", "\r"] {
+        JS.i += 1
+    }
+}
+
+fn json_value() {
+    json_ws()
+    if JS.i >= len(JS.cs) {
+        throw "unexpected end of line"
+    }
+    let c = JS.cs[JS.i]
+    if c == "{" {
+        JS.i += 1
+        var m = {}
+        json_ws()
+        if JS.i < len(JS.cs) and JS.cs[JS.i] == "}" {
+            JS.i += 1
+            return m
+        }
+        loop {
+            json_ws()
+            let k = json_string()
+            json_ws()
+            if JS.i >= len(JS.cs) or JS.cs[JS.i] != ":" {
+                throw "expected ':'"
+            }
+            JS.i += 1
+            m[k] = json_value()
+            json_ws()
+            if JS.i < len(JS.cs) and JS.cs[JS.i] == "," {
+                JS.i += 1
+                continue
+            }
+            if JS.i < len(JS.cs) and JS.cs[JS.i] == "}" {
+                JS.i += 1
+                return m
+            }
+            throw "expected ',' or '}'"
+        }
+    }
+    if c == "[" {
+        JS.i += 1
+        var a = []
+        json_ws()
+        if JS.i < len(JS.cs) and JS.cs[JS.i] == "]" {
+            JS.i += 1
+            return a
+        }
+        loop {
+            a.push(json_value())
+            json_ws()
+            if JS.i < len(JS.cs) and JS.cs[JS.i] == "," {
+                JS.i += 1
+                continue
+            }
+            if JS.i < len(JS.cs) and JS.cs[JS.i] == "]" {
+                JS.i += 1
+                return a
+            }
+            throw "expected ',' or ']'"
+        }
+    }
+    if c == "\"" {
+        return json_string()
+    }
+    for word in [["true", true], ["false", false], ["null", null]] {
+        let w = word[0]
+        if join(JS.cs[JS.i:JS.i + len(w)], "") == w {
+            JS.i += len(w)
+            return word[1]
+        }
+    }
+    var num = ""
+    while JS.i < len(JS.cs) and JS.cs[JS.i] in ["-", "+", ".", "e", "E", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+        num = num + JS.cs[JS.i]
+        JS.i += 1
+    }
+    if num == "" {
+        throw "unexpected '${c}'"
+    }
+    return num
+}
+
+fn json_string() {
+    if JS.i >= len(JS.cs) or JS.cs[JS.i] != "\"" {
+        throw "expected a string"
+    }
+    JS.i += 1
+    var s = ""
+    while JS.i < len(JS.cs) {
+        let c = JS.cs[JS.i]
+        if c == "\"" {
+            JS.i += 1
+            return s
+        }
+        if c == "\\" and JS.i + 1 < len(JS.cs) {
+            let e = JS.cs[JS.i + 1]
+            JS.i += 2
+            if e == "n" {
+                s = s + "\n"
+            } elif e == "t" {
+                s = s + "\t"
+            } elif e == "r" {
+                s = s + "\r"
+            } elif e == "u" and JS.i + 4 <= len(JS.cs) {
+                s = s + os.chr(hex_val(join(JS.cs[JS.i:JS.i + 4], "")))
+                JS.i += 4
+            } else {
+                s = s + e
+            }
+            continue
+        }
+        s = s + c
+        JS.i += 1
+    }
+    throw "unfinished string"
+}
+
+fn json_quote(s) {
+    var o = "\""
+    for c in s.chars() {
+        if c == "\"" or c == "\\" {
+            o = o + "\\" + c
+        } elif c == "\n" {
+            o = o + "\\n"
+        } elif c == "\t" {
+            o = o + "\\t"
+        } elif os.ord(c) < 32 {
+            o = o + "\\u00" + "0123456789abcdef"[floor(os.ord(c) / 16)] + "0123456789abcdef"[os.ord(c) % 16]
+        } else {
+            o = o + c
+        }
+    }
+    return o + "\""
+}
+
+// ---- spire-history ----
+
+fn history_usage() {
+    outl("Usage: spire-history [options] [TEXT]")
+    outl("  -n, --tail N      the last N entries")
+    outl("      --head N      the first N entries")
+    outl("  -f, --follow      keep printing new entries (Ctrl+C stops)")
+    outl("  -s, --search TEXT entries containing TEXT (also: a bare TEXT)")
+    outl("  -p, --prefix TEXT entries starting with TEXT")
+    outl("  -r, --regex PAT   entries matching an extended regex")
+    outl("  -R, --reverse     newest first")
+    outl("  -N, --no-numbers  without the entry numbers")
+    outl("  -u, --unique      each command once (its newest use)")
+    outl("  -j, --json        one JSON object per line")
+    outl("  -d, --delete N|TEXT  delete entry N, or every entry equal to TEXT")
+    outl("      --dedupe      remove repeated entries from the file")
+    outl("      --clear       delete the whole history")
+    outl("      --stats       totals and the most used commands")
+    outl("      --path        where the history file is")
+    return 0
+}
+
+fn history_save_all() {
+    os.mkdir(os.home() + "/.local/share/spire")
+    os.write_file(history_path(), len(HISTORY) > 0 ? join(HISTORY, "\n") + "\n" : "")
+}
+
+fn history_print_entry(n, h, numbers, json) {
+    if json {
+        outl("{\"n\":${n},\"cmd\":" + json_quote(h) + "}")
+    } elif numbers {
+        let dim = tty_out() ? "\e[90m" : ""
+        let reset = tty_out() ? "\e[0m" : ""
+        outl(dim + pad_left(str(n), 5) + reset + "  " + h)
+    } else {
+        outl(h)
+    }
+}
+
+fn builtin_spire_history(argv) {
+    if len(HISTORY) == 0 {
+        load_history()
+    }
+    var tail = -1
+    var head = -1
+    var follow = false
+    var search = null
+    var prefix = null
+    var regex = null
+    var newest_first = false
+    var numbers = true
+    var unique = false
+    var json = false
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        let next = i + 1 < len(argv) ? argv[i + 1] : null
+        if a == "-h" or a == "--help" {
+            return history_usage()
+        } elif (a == "-n" or a == "--tail" or a == "-t") and next != null {
+            tail = num_arg("spire-history", next) ?? 10
+            i += 1
+        } elif a.starts_with("--tail=") {
+            tail = num_arg("spire-history", a[7:]) ?? 10
+        } elif a == "--head" and next != null {
+            head = num_arg("spire-history", next) ?? 10
+            i += 1
+        } elif a == "-f" or a == "--follow" {
+            follow = true
+        } elif (a == "-s" or a == "--search") and next != null {
+            search = next
+            i += 1
+        } elif (a == "-p" or a == "--prefix") and next != null {
+            prefix = next
+            i += 1
+        } elif (a == "-r" or a == "--regex") and next != null {
+            regex = next
+            i += 1
+        } elif a == "-R" or a == "--reverse" {
+            newest_first = true
+        } elif a == "-N" or a == "--no-numbers" {
+            numbers = false
+        } elif a == "-u" or a == "--unique" {
+            unique = true
+        } elif a == "-j" or a == "--json" {
+            json = true
+        } elif (a == "-d" or a == "--delete") and next != null {
+            return history_delete(next)
+        } elif a == "--clear" {
+            HISTORY = []
+            history_save_all()
+            return 0
+        } elif a == "--dedupe" {
+            return history_dedupe()
+        } elif a == "--stats" {
+            return history_stats()
+        } elif a == "--path" {
+            outl(history_path())
+            return 0
+        } elif a.starts_with("-") and a != "-" {
+            err("spire-history: ${a}: unknown option (spire-history --help lists them)")
+            return 2
+        } else {
+            search = a
+        }
+        i += 1
+    }
+    var entries = []
+    var n = 1
+    for h in HISTORY {
+        entries.push([n, h])
+        n += 1
+    }
+    let keep = |h| (search == null or h.index_of(search) >= 0) and (prefix == null or h.starts_with(prefix)) and (regex == null or os.regex(regex, h) != null)
+    entries = [e for e in entries if keep(e[1])]
+    if unique {
+        var seen = {}
+        var out_list = []
+        var k = len(entries) - 1
+        while k >= 0 {
+            if not (entries[k][1] in seen) {
+                seen[entries[k][1]] = true
+                out_list = [entries[k]] + out_list
+            }
+            k -= 1
+        }
+        entries = out_list
+    }
+    if head >= 0 {
+        entries = entries[:min(head, len(entries))]
+    }
+    if tail >= 0 {
+        entries = tail == 0 ? [] : entries[max(0, len(entries) - tail):]
+    } elif follow and head < 0 and search == null and prefix == null and regex == null {
+        entries = entries[max(0, len(entries) - 10):]
+    }
+    if newest_first {
+        entries = reverse(entries)
+    }
+    for e in entries {
+        history_print_entry(e[0], e[1], numbers, json)
+    }
+    if not follow {
+        return len(entries) > 0 or (search == null and prefix == null and regex == null) ? 0 : 1
+    }
+    // -f: watch the file for entries added by any Spire
+    os.trap(SIGNALS["INT"], "catch")
+    var seen_count = len(file_lines(history_path()))
+    var num = seen_count
+    var stop = false
+    while not stop {
+        os.sleep_ms(300)
+        for s in os.pending_signals() {
+            if s == SIGNALS["INT"] {
+                stop = true
+            }
+        }
+        let lines = file_lines(history_path())
+        if len(lines) < seen_count {
+            seen_count = len(lines) // cleared or deduped: start over from here
+            num = seen_count
+        }
+        for h in lines[seen_count:] {
+            num += 1
+            if keep(h) {
+                history_print_entry(num, h, numbers, json)
+            }
+        }
+        seen_count = len(lines)
+    }
+    os.trap(SIGNALS["INT"], "default")
+    return 0
+}
+
+fn history_delete(what) {
+    var target = -1
+    try {
+        target = parse_int(what)
+    } catch e {
+    }
+    let before = len(HISTORY)
+    if target >= 1 and target <= len(HISTORY) and str(target) == what {
+        var k = 1
+        var kept = []
+        for h in HISTORY {
+            if k != target {
+                kept.push(h)
+            }
+            k += 1
+        }
+        HISTORY = kept
+    } else {
+        HISTORY = [h for h in HISTORY if h != what]
+    }
+    let gone = before - len(HISTORY)
+    if gone == 0 {
+        err("spire-history: nothing matches ${what}")
+        return 1
+    }
+    history_save_all()
+    outl("deleted ${gone} " + (gone == 1 ? "entry" : "entries"))
+    return 0
+}
+
+fn history_dedupe() {
+    var seen = {}
+    var kept = []
+    var k = len(HISTORY) - 1
+    while k >= 0 {
+        if not (HISTORY[k] in seen) {
+            seen[HISTORY[k]] = true
+            kept = [HISTORY[k]] + kept
+        }
+        k -= 1
+    }
+    let gone = len(HISTORY) - len(kept)
+    HISTORY = kept
+    history_save_all()
+    outl("removed ${gone} repeated " + (gone == 1 ? "entry" : "entries"))
+    return 0
+}
+
+fn history_stats() {
+    var counts = {}
+    for h in HISTORY {
+        let w = h.trim().split(" ")[0]
+        counts[w] = (counts[w] ?? 0) + 1
+    }
+    var uniq = {}
+    for h in HISTORY {
+        uniq[h] = true
+    }
+    outl("entries: ${len(HISTORY)}")
+    outl("unique:  ${len(keys(uniq))}")
+    outl("most used:")
+    var left = {}
+    for (k, v) in items(counts) {
+        left[k] = v
+    }
+    var shown = 0
+    while shown < 10 and len(left) > 0 {
+        var best = null
+        for (k, v) in items(left) {
+            if best == null or v > left[best] {
+                best = k
+            }
+        }
+        outl(pad_left(str(left[best]), 7) + "  " + best)
+        remove(left, best)
+        shown += 1
+    }
+    return 0
+}
+
+// ---- color presets (spire -CC) ----
+
+// [name, description, stripe colors, highlight colors]
+// highlight: command, param, quote, error, comment, operator/end, redirection, autosuggestion
+const THEMES = [
+    ["fish", "fish's default colors", [],
+     {command: "blue", param: "cyan", quote: "yellow", error: "brred", comment: "red", end: "green", redirection: "cyan --bold", autosuggestion: "brblack", operator: "brcyan"}],
+    ["config", "colors from your fish and Spire config (fish_color_*)", [], {}],
+    ["trans", "transgender pride flag", ["5BCEFA", "F5A9B8", "FFFFFF", "F5A9B8", "5BCEFA"],
+     {command: "5BCEFA --bold", param: "F5A9B8", quote: "FFFFFF", error: "FF5F87", comment: "8FA3B5", end: "F5A9B8", redirection: "5BCEFA", autosuggestion: "6C7A89", operator: "F5A9B8"}],
+    ["trans-fem", "transfeminine flag", ["73DEFF", "FFE2EE", "FFB5D6", "FE8CC8", "FFB5D6", "FFE2EE", "73DEFF"],
+     {command: "FE8CC8 --bold", param: "FFB5D6", quote: "FFE2EE", error: "FF5F87", comment: "9C8A94", end: "73DEFF", redirection: "73DEFF", autosuggestion: "7A6A72", operator: "FFB5D6"}],
+    ["trans-masc", "transmasculine flag", ["FF8ABD", "CDF5FE", "9AEBFF", "74DFFF", "9AEBFF", "CDF5FE", "FF8ABD"],
+     {command: "74DFFF --bold", param: "9AEBFF", quote: "CDF5FE", error: "FF5F87", comment: "8A9CA3", end: "FF8ABD", redirection: "FF8ABD", autosuggestion: "6A7C82", operator: "9AEBFF"}],
+    ["trans-ace", "transgender and asexual flags together", ["5BCEFA", "F5A9B8", "FFFFFF", "A3A3A3", "800080"],
+     {command: "5BCEFA --bold", param: "F5A9B8", quote: "FFFFFF", error: "FF5F87", comment: "A3A3A3", end: "B05CC0", redirection: "B05CC0", autosuggestion: "707070", operator: "F5A9B8"}],
+    ["pride", "pride rainbow flag", ["E40303", "FF8C00", "FFED00", "008026", "24408E", "732982"],
+     {command: "FF8C00 --bold", param: "FFED00", quote: "00B140", error: "E40303", comment: "7A5C99", end: "4F6FD0", redirection: "A45ACF", autosuggestion: "707070", operator: "4F6FD0"}],
+    ["bw", "black and white", ["FFFFFF", "A0A0A0", "000000"],
+     {command: "white --bold", param: "white", quote: "A0A0A0", error: "white --underline", comment: "707070", end: "white", redirection: "white", autosuggestion: "5A5A5A", operator: "A0A0A0"}]
+]
+
+const THEME_VARS = ["command", "param", "quote", "error", "comment", "end", "redirection", "autosuggestion", "operator"]
+
+fn find_theme(name) {
+    let n = name.lower().replace("_", "-").replace(" ", "-")
+    let alias = {"default": "fish", "trans-feminine": "trans-fem", "transfem": "trans-fem", "trans-masculine": "trans-masc",
+                 "transmasc": "trans-masc", "ace": "trans-ace", "trans+ace": "trans-ace", "rainbow": "pride",
+                 "pride-2020": "pride", "b&w": "bw", "black-white": "bw", "mono": "bw", "fish-config": "config", "spire": "config"}
+    let k = alias[n] ?? n
+    for t in THEMES {
+        if t[0] == k {
+            return t
+        }
+    }
+    return null
+}
+
+fn stripe_bar(colors, width) {
+    if len(colors) == 0 {
+        return ""
+    }
+    var s = ""
+    let each = max(1, floor(width / len(colors)))
+    for c in colors {
+        s = s + "\e[48;2;${hex_val(c[0:2])};${hex_val(c[2:4])};${hex_val(c[4:6])}m" + " " * each
+    }
+    return s + "\e[0m"
+}
+
+// the first stripe colors of the chosen theme, for Spire's own output
+fn theme_colors() {
+    let t = find_theme(var_get1("spire_theme") ?? "fish")
+    return t == null ? [] : t[2]
+}
+
+fn accent(text, k) {
+    let cs = theme_colors()
+    if not tty_out() {
+        return text
+    }
+    if len(cs) == 0 {
+        return "\e[1;36m" + text + "\e[0m"
+    }
+    let c = cs[k % len(cs)]
+    return "\e[1;38;2;${hex_val(c[0:2])};${hex_val(c[2:4])};${hex_val(c[4:6])}m" + text + "\e[0m"
+}
+
+fn apply_theme(name, save) {
+    let t = find_theme(name)
+    if t == null {
+        err("spire: ${name}: no such color preset (spire -CC lists them)")
+        return 1
+    }
+    if t[0] != "config" {
+        for k in THEME_VARS {
+            let v = t[3][k] ?? null
+            if v != null {
+                let vals = [x for x in v.split(" ") if x != ""]
+                var_set("fish_color_" + k, vals, "global")
+                if save {
+                    uv_store("fish_color_" + k, false)
+                }
+            }
+        }
+    } else {
+        // back to what fish (or set -U) has: drop Spire's own values
+        for k in THEME_VARS {
+            let n = "fish_color_" + k
+            if save and n in UNIVERSAL {
+                remove(UNIVERSAL, n)
+            }
+        }
+        let fishv = read_uv_file(fish_dir() + "/fish_variables")[0]
+        for k in THEME_VARS {
+            let n = "fish_color_" + k
+            if n in fishv {
+                UNIVERSAL[n] = fishv[n]
+                var_set(n, fishv[n].vals, "global")
+            }
+        }
+        if save {
+            save_universal()
+        }
+    }
+    var_set("spire_theme", [t[0]], "global")
+    if save {
+        uv_store("spire_theme", false)
+    }
+    refresh_colors()
+    return 0
+}
+
+fn show_themes() {
+    let cur = var_get1("spire_theme") ?? "fish"
+    var i = 1
+    for t in THEMES {
+        let mark = t[0] == cur ? "●" : " "
+        let bar = os.isatty(1) ? stripe_bar(t[2], 14) : ""
+        outl(" ${mark} " + pad_left(str(i), 2) + ") " + pad_right(t[0], 11) + pad_right(bar == "" ? "" : bar, 0) + (bar == "" ? "" : "  ") + t[1])
+        i += 1
+    }
+}
+
+fn spire_colors(args) {
+    if len(args) > 0 {
+        return apply_theme(args[0], true)
+    }
+    show_themes()
+    if not os.isatty(0) {
+        return 0
+    }
+    os.write("Pick a preset (number or name, Enter keeps the current one): ")
+    let ans = (os.read_line() ?? "").trim()
+    if ans == "" {
+        return 0
+    }
+    var name = ans
+    try {
+        let n = parse_int(ans)
+        if n >= 1 and n <= len(THEMES) {
+            name = THEMES[n - 1][0]
+        }
+    } catch e {
+    }
+    let st = apply_theme(name, true)
+    if st == 0 {
+        outl("Colors set to ${find_theme(name)[0]}. New Spire windows use them too.")
+    }
+    return st
+}
+
+fn builtin_spire_colors(argv) {
+    return spire_colors(argv[1:])
+}
+
+// a theme from the config: for this session, not saved
+fn builtin_spire_colors_apply(argv) {
+    return len(argv) > 1 ? apply_theme(argv[1], false) : 1
+}
+
+// the editor's highlight colors from fish_color_* (theme or fish's own)
+fn refresh_colors() {
+    let pick = |name, fallback| {
+        let v = var_lookup("fish_color_" + name)
+        if v == null or len(v) == 0 {
+            return fallback
+        }
+        let c = fish_color(v)
+        return c == "" ? fallback : c
+    }
+    C_COMMAND = pick("command", "")
+    C_ERROR = pick("error", "\e[91m")
+    C_PARAM = pick("param", "\e[36m")
+    C_QUOTE = pick("quote", "\e[33m")
+    C_END = pick("end", "\e[32m")
+    C_REDIR = pick("redirection", "\e[1;36m")
+    C_COMMENT = pick("comment", "\e[31m")
+    C_SUGGEST = pick("autosuggestion", "\e[90m")
+}
+
+// ---- spit: the Spire path interface ----
+
+const SPIT_GLOBAL = "/etc/spire/paths"
+
+fn spit_user_file() {
+    return spire_config_dir() + "/paths"
+}
+
+var SESSION_PATHS = []
+
+fn path_list() {
+    var out_list = []
+    for v in var_lookup("PATH") ?? [] {
+        for p in v.split(":") {
+            if p != "" {
+                out_list.push(p)
+            }
+        }
+    }
+    return out_list
+}
+
+fn set_path_list(l) {
+    var seen = {}
+    var out_list = []
+    for p in l {
+        if not (p in seen) {
+            seen[p] = true
+            out_list.push(p)
+        }
+    }
+    GLOBALS["PATH"] = out_list
+    var_export("PATH")
+}
+
+fn spit_expand(d) {
+    var p = d
+    if p == "~" or p.starts_with("~/") {
+        p = os.home() + p[1:]
+    }
+    if not p.starts_with("/") {
+        p = os.cwd() + "/" + p
+    }
+    return normalize_path(p)
+}
+
+// global and user paths go in front of $PATH at startup
+fn load_spit_paths() {
+    let extra = file_lines(SPIT_GLOBAL) + file_lines(spit_user_file())
+    if len(extra) == 0 {
+        return
+    }
+    let cur = path_list()
+    set_path_list([p.trim() for p in extra if not (p.trim() in cur)] + cur)
+}
+
+fn path_origin(p) {
+    if p in SESSION_PATHS {
+        return "session"
+    }
+    if p in file_lines(spit_user_file()) {
+        return "user"
+    }
+    if p in file_lines(SPIT_GLOBAL) {
+        return "global"
+    }
+    if p in (var_lookup("fish_user_paths") ?? []) {
+        return "fish_user_paths"
+    }
+    return "inherited"
+}
+
+fn spit_table(json) {
+    let rows = path_list()
+    var seen = {}
+    var data = []
+    var i = 1
+    for p in rows {
+        let st = os.stat(p)
+        let n = st != null and st.dir ? len(os.listdir(p) ?? []) : 0
+        let state = st == null ? "missing" : not st.dir ? "not a dir" : p in seen ? "duplicate" : "ok"
+        seen[p] = true
+        data.push([str(i), tilde(p), path_origin(p), state, str(n)])
+        i += 1
+    }
+    if json {
+        for r in data {
+            outl("{\"n\":${r[0]},\"dir\":" + json_quote(rows[parse_int(r[0]) - 1]) + ",\"from\":" + json_quote(r[2]) + ",\"state\":" + json_quote(r[3]) + ",\"entries\":${r[4]}}")
+        }
+        return 0
+    }
+    let head = ["#", "Directory", "From", "State", "Entries"]
+    var w = [len(h) for h in head]
+    for r in data {
+        var k = 0
+        for c in r {
+            w[k] = max(w[k], os.width(c))
+            k += 1
+        }
+    }
+    let tty = tty_out()
+    let line = |l, m, r| l + join(["─" * (x + 2) for x in w], m) + r
+    let cell = |c, k| (k == 0 or k == 4) ? " " * (w[k] - os.width(c)) + c : c + " " * (w[k] - os.width(c))
+    outl(line("╭", "┬", "╮"))
+    var hc = []
+    var k = 0
+    for h in head {
+        hc.push(" " + (tty ? accent(cell(h, k), k) : cell(h, k)) + " ")
+        k += 1
+    }
+    outl("│" + join(hc, "│") + "│")
+    outl(line("├", "┼", "┤"))
+    for r in data {
+        var cs = []
+        k = 0
+        for c in r {
+            var t = cell(c, k)
+            if tty and k == 3 and c != "ok" {
+                t = "\e[31m" + t + "\e[0m"
+            } elif tty and k == 0 {
+                t = "\e[90m" + t + "\e[0m"
+            }
+            cs.push(" " + t + " ")
+            k += 1
+        }
+        outl("│" + join(cs, "│") + "│")
+    }
+    outl(line("╰", "┴", "╯"))
+    return 0
+}
+
+fn spit_usage() {
+    outl("spit - the Spire path interface")
+    outl("  spit                 table of the directories in \$PATH")
+    outl("  spit -U DIR...       add for you (~/.config/spire/paths)")
+    outl("  spit -g DIR...       add for every user (/etc/spire/paths, asks sudo)")
+    outl("  spit -s DIR...       add for this session only")
+    outl("  spit -r [-U|-g] DIR  remove (from \$PATH, and from that file)")
+    outl("  spit -a, --append    add at the end instead of the front")
+    outl("  spit -l, --list      plain list, one per line")
+    outl("  spit -j, --json      one JSON object per line")
+    outl("  spit -c, --check     only the missing and repeated entries")
+    return 0
+}
+
+fn file_without(path, dirs) {
+    return join([l for l in file_lines(path) if not (l.trim() in dirs)], "\n")
+}
+
+fn builtin_spit(argv) {
+    var mode = "table"
+    var target = "session"
+    var remove_mode = false
+    var append = false
+    var dirs = []
+    for a in argv[1:] {
+        if a == "-h" or a == "--help" {
+            return spit_usage()
+        } elif a == "-g" or a == "--global" {
+            target = "global"
+        } elif a == "-U" or a == "--user" {
+            target = "user"
+        } elif a == "-s" or a == "--session" {
+            target = "session"
+        } elif a == "-r" or a == "--remove" {
+            remove_mode = true
+        } elif a == "-a" or a == "--append" {
+            append = true
+        } elif a == "-l" or a == "--list" {
+            mode = "list"
+        } elif a == "-j" or a == "--json" {
+            mode = "json"
+        } elif a == "-c" or a == "--check" {
+            mode = "check"
+        } elif a.starts_with("-") {
+            err("spit: ${a}: unknown option (spit -h lists them)")
+            return 2
+        } else {
+            dirs.push(spit_expand(a))
+        }
+    }
+    if len(dirs) == 0 {
+        if mode == "list" {
+            for p in path_list() {
+                outl(p)
+            }
+            return 0
+        }
+        if mode == "check" {
+            var seen = {}
+            var bad = 0
+            for p in path_list() {
+                let st = os.stat(p)
+                if st == null or not st.dir or p in seen {
+                    outl((p in seen ? "duplicate  " : "missing    ") + p)
+                    bad += 1
+                }
+                seen[p] = true
+            }
+            return bad > 0 ? 1 : 0
+        }
+        return spit_table(mode == "json")
+    }
+    if remove_mode {
+        set_path_list([p for p in path_list() if not (p in dirs)])
+        SESSION_PATHS = [p for p in SESSION_PATHS if not (p in dirs)]
+        if target == "user" {
+            os.mkdir(spire_config_dir())
+            os.write_file(spit_user_file(), file_without(spit_user_file(), dirs) + "\n")
+        } elif target == "global" {
+            return spit_write_global(file_without(SPIT_GLOBAL, dirs))
+        }
+        return 0
+    }
+    for d in dirs {
+        if os.stat(d) == null {
+            err("spit: ${d}: doesn't exist (added anyway)")
+        }
+    }
+    let rest = [p for p in path_list() if not (p in dirs)]
+    set_path_list(append ? rest + dirs : dirs + rest)
+    if target == "session" {
+        SESSION_PATHS = SESSION_PATHS + dirs
+        return 0
+    }
+    if target == "user" {
+        let have = file_lines(spit_user_file())
+        os.mkdir(spire_config_dir())
+        os.write_file(spit_user_file(), join(have + [d for d in dirs if not (d in have)], "\n") + "\n")
+        outl("spit: added for you: " + join([tilde(d) for d in dirs], " "))
+        return 0
+    }
+    let have = file_lines(SPIT_GLOBAL)
+    return spit_write_global(join(have + [d for d in dirs if not (d in have)], "\n"))
+}
+
+// /etc/spire/paths needs root: sudo asks for the password when needed
+fn spit_write_global(text) {
+    let body = text.trim() == "" ? "" : text.trim() + "\n"
+    var cmd = ["sh", "-c", "mkdir -p /etc/spire && cat > /etc/spire/paths"]
+    if not os.is_root() {
+        if os.which("sudo") == null {
+            err("spit: -g needs root (no sudo found)")
+            return 1
+        }
+        cmd = ["sudo"] + cmd
+    }
+    INPUT.push(body)
+    let st = run_external([cmd], [])
+    INPUT.pop()
+    if st == 0 {
+        outl("spit: updated " + SPIT_GLOBAL)
+    } else {
+        err("spit: couldn't write ${SPIT_GLOBAL}")
+    }
+    return st
+}
+
+// ---- the mixed config: config.lua, config.jsonl, config.fish, config.zxx ----
+
+const LUA_PRELUDE = "local spire = {} " +
+    "local function enc(v) " +
+    "if type(v) == 'table' then local t = {} for i, x in ipairs(v) do t[i] = enc(x) end return '[' .. table.concat(t, ',') .. ']' end " +
+    "if type(v) == 'boolean' or type(v) == 'number' then return tostring(v) end " +
+    "return '\"' .. (tostring(v):gsub('[%c\"\\\\]', function(c) return string.format('\\\\u%04x', c:byte()) end)) .. '\"' end " +
+    "local function emit(t) local p = {} for k, v in pairs(t) do p[#p + 1] = enc(k) .. ':' .. enc(v) end io.write('{' .. table.concat(p, ',') .. '}\\n') end " +
+    "function spire.set(name, ...) emit({set = name, value = {...}}) end " +
+    "function spire.setx(name, ...) emit({set = name, value = {...}, export = true}) end " +
+    "function spire.env(name, value) emit({env = name, value = tostring(value)}) end " +
+    "function spire.alias(name, cmd) emit({alias = name, command = cmd}) end " +
+    "function spire.abbr(name, exp) emit({abbr = name, expansion = exp}) end " +
+    "function spire.path(dir) emit({path = dir}) end " +
+    "function spire.theme(name) emit({theme = name}) end " +
+    "function spire.run(code) emit({run = code}) end " +
+    "function spire.source(file) emit({source = file}) end " +
+    "spire.home = os.getenv('HOME') " +
+    "_G.spire = spire"
+
+const ZXX_PRELUDE = join([
+    "// Spire's config helpers: each call prints one JSONL line for Spire",
+    "fn spire_q(s) {",
+    "    var o = \"\\\"\"",
+    "    for c in str(s).chars() {",
+    "        if c == \"\\\"\" or c == \"\\\\\" { o = o + \"\\\\\" + c } elif c == \"\\n\" { o = o + \"\\\\n\" } else { o = o + c }",
+    "    }",
+    "    return o + \"\\\"\"",
+    "}",
+    "fn spire_list(vals) {",
+    "    var parts = []",
+    "    for v in vals { parts.push(spire_q(v)) }",
+    "    return \"[\" + join(parts, \",\") + \"]\"",
+    "}",
+    "fn set(name, vals) { println(\"{\\\"set\\\":\" + spire_q(name) + \",\\\"value\\\":\" + spire_list(vals) + \"}\") }",
+    "fn setx(name, vals) { println(\"{\\\"set\\\":\" + spire_q(name) + \",\\\"value\\\":\" + spire_list(vals) + \",\\\"export\\\":true}\") }",
+    "fn env(name, value) { println(\"{\\\"env\\\":\" + spire_q(name) + \",\\\"value\\\":\" + spire_q(value) + \"}\") }",
+    "fn alias(name, cmd) { println(\"{\\\"alias\\\":\" + spire_q(name) + \",\\\"command\\\":\" + spire_q(cmd) + \"}\") }",
+    "fn abbr(name, exp) { println(\"{\\\"abbr\\\":\" + spire_q(name) + \",\\\"expansion\\\":\" + spire_q(exp) + \"}\") }",
+    "fn path(dir) { println(\"{\\\"path\\\":\" + spire_q(dir) + \"}\") }",
+    "fn theme(name) { println(\"{\\\"theme\\\":\" + spire_q(name) + \"}\") }",
+    "fn run(code) { println(\"{\\\"run\\\":\" + spire_q(code) + \"}\") }",
+    "fn Main() { Config() }",
+    ""
+], "\n")
+
+fn find_lua() {
+    for l in ["lua5.5", "lua55", "lua", "lua5.4", "lua54", "luajit"] {
+        if os.which(l) != null {
+            return l
+        }
+    }
+    return null
+}
+
+fn find_whetstone() {
+    for w in [os.which("whetstone"), os.home() + "/.local/bin/whetstone", "/usr/local/bin/whetstone"] {
+        if w != null and os.stat(w) != null {
+            return w
+        }
+    }
+    return null
+}
+
+// one config line as fish code
+fn config_entry_code(e) {
+    let q = shell_quote
+    let vals = |v| type(v) == "list" ? join([q(str(x)) for x in v], " ") : q(str(v))
+    if "set" in e {
+        let flags = "-g" + ((e["export"] ?? false) ? "x" : "") + ((e["universal"] ?? false) ? "U" : "")
+        return "set ${flags} " + q(e["set"]) + " " + vals(e["value"] ?? [])
+    }
+    if "env" in e {
+        return "set -gx " + q(e["env"]) + " " + vals(e["value"] ?? "")
+    }
+    if "alias" in e {
+        return "alias " + q(e["alias"]) + " " + q(e["command"] ?? "")
+    }
+    if "abbr" in e {
+        return "abbr -a " + q(e["abbr"]) + " " + q(e["expansion"] ?? "")
+    }
+    if "path" in e {
+        return "spit -s " + vals(e["path"])
+    }
+    if "theme" in e {
+        return "spire-colors-apply " + q(e["theme"])
+    }
+    if "run" in e {
+        return str(e["run"])
+    }
+    if "source" in e {
+        return "source " + q(e["source"])
+    }
+    return null
+}
+
+fn run_jsonl(text, path) {
+    var n = 0
+    for line in text.split("\n") {
+        n += 1
+        let l = line.trim()
+        if l == "" or l.starts_with("//") or l.starts_with("#") {
+            continue
+        }
+        try {
+            let e = json_parse(l)
+            if type(e) != "map" {
+                err("${path}:${n}: expected a JSON object")
+                continue
+            }
+            let code = config_entry_code(e)
+            if code == null {
+                err("${path}:${n}: unknown entry (use set, env, alias, abbr, path, theme, run or source)")
+                continue
+            }
+            run_source(code, path)
+        } catch ex {
+            err("${path}:${n}: ${ex}")
+        }
+    }
+}
+
+fn load_spire_config() {
+    let d = spire_config_dir()
+    let lua_file = d + "/config.lua"
+    if os.stat(lua_file) != null {
+        let lua = find_lua()
+        if lua == null {
+            err("${lua_file}: no lua found (install lua to use it)")
+        } else {
+            run_jsonl(run_capture(shell_quote(lua) + " -e " + shell_quote(LUA_PRELUDE) + " " + shell_quote(lua_file)), lua_file)
+        }
+    }
+    let jsonl = d + "/config.jsonl"
+    let jt = os.read_file(jsonl)
+    if jt != null {
+        run_jsonl(jt, jsonl)
+    }
+    let fishc = d + "/config.fish"
+    let ft = os.read_file(fishc)
+    if ft != null {
+        run_source(ft, fishc)
+    }
+    let zxx = d + "/config.zxx"
+    let zt = os.read_file(zxx)
+    if zt != null {
+        let w = find_whetstone()
+        if w == null {
+            err("${zxx}: whetstone not found")
+        } else {
+            run_jsonl(run_zxx_config(w, zt, zxx), zxx)
+        }
+    }
+    FLAGS.exit = false
+}
+
+// config.zxx is compiled once per change and cached in ~/.cache/spire
+fn run_zxx_config(w, text, path) {
+    let cache = os.home() + "/.cache/spire/zxx-config"
+    os.mkdir(cache + "/src")
+    let src = ZXX_PRELUDE + text
+    let old = os.read_file(cache + "/src/main.zxx")
+    if old != src {
+        os.write_file(cache + "/config.wtf", "[project]\nname = \"spire-config\"\nentry = \"src/main.zxx\"\nhost = \"standalone\"\n")
+        os.write_file(cache + "/src/main.zxx", src)
+    }
+    return run_capture(shell_quote(w) + " run " + shell_quote(cache) + " 2>&1")
+}
+
+const CONFIG_TEMPLATES = {
+    "config.lua": "-- Spire config in Lua. Runs first. Helpers:\n--   spire.set(name, ...)   spire.setx(name, ...)   spire.env(name, value)\n--   spire.alias(name, cmd) spire.abbr(name, text)  spire.path(dir)\n--   spire.theme(name)      spire.run(fish_code)    spire.source(file)\n\n-- spire.alias('ll', 'ls -lh')\n",
+    "config.jsonl": "// Spire config as JSON lines. Runs second. One object per line:\n// {\"set\": \"name\", \"value\": [\"a\", \"b\"], \"export\": false}\n// {\"env\": \"EDITOR\", \"value\": \"nano\"}\n// {\"alias\": \"ll\", \"command\": \"ls -lh\"}\n// {\"abbr\": \"gs\", \"expansion\": \"git status\"}\n// {\"path\": \"~/bin\"}\n// {\"theme\": \"trans\"}\n// {\"run\": \"echo hello\"}\n",
+    "config.fish": "# Spire config in fish syntax. Runs third, after ~/.config/fish/config.fish.\n",
+    "config.zxx": "// Spire config in Zsharpend. Runs last. Fill in Config():\n//   set(name, [values])  setx(name, [values])  env(name, value)\n//   alias(name, cmd)     abbr(name, text)      path(dir)\n//   theme(name)          run(fish_code)\n\nfn Config() {\n}\n"
+}
+
+fn edit_spire_config(which) {
+    let d = spire_config_dir()
+    os.mkdir(d)
+    var files = []
+    for name in ["config.lua", "config.jsonl", "config.fish", "config.zxx"] {
+        if which != null and not name.ends_with("." + which) {
+            continue
+        }
+        let p = d + "/" + name
+        if os.stat(p) == null {
+            os.write_file(p, CONFIG_TEMPLATES[name])
+        }
+        files.push(p)
+    }
+    if len(files) == 0 {
+        err("spire: ${which}: pick lua, jsonl, fish or zxx")
+        return 2
+    }
+    let ed = editor_argv(null)
+    if ed == null {
+        err("spire: no editor found; set \$EDITOR")
+        return 1
+    }
+    return run_external([ed + files], [])
+}
+
+// fish's config.fish copied into Spire's, to change on its own
+fn import_fish_config() {
+    let src = fish_dir() + "/config.fish"
+    let t = os.read_file(src)
+    if t == null {
+        err("spire: ${src} doesn't exist")
+        return 1
+    }
+    let dst = spire_config_dir() + "/config.fish"
+    os.mkdir(spire_config_dir())
+    let old = os.read_file(dst) ?? ""
+    os.write_file(dst, old + "\n# imported from ${src}\n" + t)
+    outl("spire: added ${tilde(src)} to ${tilde(dst)}")
+    return 0
+}
+
+// ---- spire -h and -D ----
+
+fn spire_help() {
+    outl(accent("Spire", 0) + " - a fish-style shell in Zsharpend")
+    outl("")
+    outl(accent("Starting", 1))
+    outl("  spire                  interactive shell")
+    outl("  spire FILE [ARGS]      run a fish, bash or zsh script")
+    outl("  spire -c 'CMD'         run a command")
+    outl("  spire -c               edit the config (Lua, JSONL, fish, zxx) in \$EDITOR")
+    outl("  spire -c lua|jsonl|fish|zxx   edit one config file")
+    outl("  spire -CC [PRESET]     colors: fish, config, trans, trans-fem, trans-masc, trans-ace, pride, bw")
+    outl("  spire -D               the manual in a pager")
+    outl("  spire -v               version     spire -h   this help")
+    outl("  spire -P               private: nothing goes into the history")
+    outl("  spire --import-fish    copy fish's config.fish into Spire's")
+    outl("")
+    outl(accent("Spire's own commands", 2))
+    outl("  spit                   \$PATH as a table; spit -U DIR (you), -g DIR (everyone)")
+    outl("  spire-history          history; --tail N, -f, -s TEXT, --stats, -d N")
+    outl("  spire-colors [PRESET]  same as spire -CC")
+    outl("  spire-update           update Spire")
+    outl("")
+    outl(accent("fish and bash/zsh", 3))
+    outl("  Your ~/.config/fish config, functions and completions load as in fish.")
+    outl("  bash and zsh syntax work too: [[ ]], \$(( )), arrays, \${(U)x}, setopt, autoload.")
+    return 0
+}
+
+fn spire_docs() {
+    var path = spire_lib_dir() + "/docs/spire.md"
+    if os.stat(path) == null {
+        path = spire_lib_dir() + "/README.md"
+    }
+    let t = os.read_file(path)
+    if t == null {
+        err("spire: the manual isn't installed (${path})")
+        return 1
+    }
+    if not os.isatty(1) {
+        os.write(t)
+        return 0
+    }
+    var pager = os.getenv("PAGER") ?? ""
+    var cmd = [w for w in pager.split(" ") if w != ""]
+    if len(cmd) == 0 {
+        cmd = os.which("less") != null ? ["less", "-R"] : os.which("more") != null ? ["more"] : []
+    }
+    if len(cmd) == 0 {
+        os.write(t)
+        return 0
+    }
+    return run_external([cmd + [path]], [])
+}

@@ -116,7 +116,7 @@ fn var_get1(name) {
     if v == null or len(v) == 0 {
         return ""
     }
-    return join(v, " ")
+    return join(v, name.ends_with("PATH") ? ":" : " ")
 }
 
 fn env_text(name, vals) {
@@ -195,7 +195,8 @@ fn var_erase(name0) {
 
 fn vars_import_env() {
     for (k, v) in items(os.environ()) {
-        GLOBALS[k] = [v]
+        // like fish, PATH-style variables become lists
+        GLOBALS[k] = k.ends_with("PATH") and v != "" ? [p for p in v.split(":") if p != ""] : [v]
         EXPORTED[k] = true
     }
     GLOBALS["fish_pid"] = [str(os.pid())]

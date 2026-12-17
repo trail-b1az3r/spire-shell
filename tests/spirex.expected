@@ -1,0 +1,40 @@
+    4  git status
+    5  echo two
+---
+    1  echo one
+    3  echo one
+    5  echo two
+---
+ls -l
+echo one
+git status
+echo two
+---
+    4  git status
+---
+    5  echo two
+---
+    2  ls -l
+    1  echo one
+---
+deleted 1 entry
+    1  echo one
+    2  echo one
+    3  git status
+    4  echo two
+---
+removed 1 repeated entry
+    1  echo one
+    2  git status
+    3  echo two
+---
+{"n":3,"cmd":"echo two"}
+--- spit
+added
+listed
+removed
+spit: added for you: /tmp/spire-spit-test
+/tmp/spire-spit-test
+0
+--- colors
+bw
