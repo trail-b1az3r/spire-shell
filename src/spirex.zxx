@@ -872,12 +872,12 @@ fn spit_write_global(text) {
 
 // ---- the mixed config: config.lua, config.jsonl, config.fish, config.zxx ----
 
-const LUA_PRELUDE = "spire = {} " +
+const LUA_PRELUDE = "spire = {} local BS = string.char(92) " +
     "local function enc(v) " +
     "if type(v) == 'table' then local t = {} for i, x in ipairs(v) do t[i] = enc(x) end return '[' .. table.concat(t, ',') .. ']' end " +
     "if type(v) == 'boolean' or type(v) == 'number' then return tostring(v) end " +
-    "return '\"' .. (tostring(v):gsub('[%c\"\\\\]', function(c) return string.format('\\\\u%04x', c:byte()) end)) .. '\"' end " +
-    "local function emit(t) local p = {} for k, v in pairs(t) do p[#p + 1] = enc(k) .. ':' .. enc(v) end io.write('{' .. table.concat(p, ',') .. '}\\n') end " +
+    "return '\"' .. (tostring(v):gsub('[%c\"' .. BS .. ']', function(c) return string.format(BS .. 'u%04x', c:byte()) end)) .. '\"' end " +
+    "local function emit(t) local p = {} for k, v in pairs(t) do p[#p + 1] = enc(k) .. ':' .. enc(v) end io.write('{' .. table.concat(p, ',') .. '}' .. string.char(10)) end " +
     "function spire.set(name, ...) emit({set = name, value = {...}}) end " +
     "function spire.setx(name, ...) emit({set = name, value = {...}, export = true}) end " +
     "function spire.env(name, value) emit({env = name, value = tostring(value)}) end " +
