@@ -198,7 +198,15 @@ fn vars_import_env() {
         GLOBALS[k] = [v]
         EXPORTED[k] = true
     }
+    // fish scripts check these to pick features; spire follows fish 4.0
+    for k in ["FISH_VERSION", "version"] {
+        if not (k in GLOBALS) {
+            GLOBALS[k] = [FISH_COMPAT_VERSION]
+        }
+    }
 }
+
+const FISH_COMPAT_VERSION = "4.0.0"
 
 // position of the last `sub` in `s`, or -1
 fn last_index(s, sub) {

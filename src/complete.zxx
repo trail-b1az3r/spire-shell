@@ -79,6 +79,16 @@ fn builtin_commandline(argv) {
     var funcs = false
     var texts = []
     var i = 1
+    // state questions: answered by the exit status, with no output
+    for a in argv[1:] {
+        if a == "--is-valid" {
+            let st = parse_program(EDIT != null ? EDIT.buf : CMDLINE.buf).status
+            return st == "ok" ? 0 : (st == "incomplete" ? 2 : 1)
+        }
+        if a == "--paging-mode" or a == "-P" or a == "--paging-full-mode" or a == "--search-mode" or a == "-S" {
+            return 1
+        }
+    }
     while i < len(argv) {
         let a = argv[i]
         i += 1

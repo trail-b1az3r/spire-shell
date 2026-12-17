@@ -122,7 +122,9 @@ fn repl() {
         let pr = make_prompt()
         // dim ⏎ marks output that didn't end with a newline (as fish does)
         let W = os.term_size()[0]
-        os.write("\e[90m⏎\e[0m" + " " * (W - 1) + "\r\e[K")
+        // \e\\ ends any escape string (OSC, DCS) that output left open,
+        // which would otherwise swallow the prompt and everything typed
+        os.write("\e\\\e[90m⏎\e[0m" + " " * (W - 1) + "\r\e[K")
         var line = read_line_interactive(pr[0], pr[1], true)
         if line == null {
             os.write("\n")
