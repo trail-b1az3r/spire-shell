@@ -872,7 +872,7 @@ fn spit_write_global(text) {
 
 // ---- the mixed config: config.lua, config.jsonl, config.fish, config.zxx ----
 
-const LUA_PRELUDE = "local spire = {} " +
+const LUA_PRELUDE = "spire = {} " +
     "local function enc(v) " +
     "if type(v) == 'table' then local t = {} for i, x in ipairs(v) do t[i] = enc(x) end return '[' .. table.concat(t, ',') .. ']' end " +
     "if type(v) == 'boolean' or type(v) == 'number' then return tostring(v) end " +
