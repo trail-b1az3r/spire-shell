@@ -1,0 +1,1222 @@
+// fishext.zxx - more of fish: exec, job control, limits, directory
+// history, universal variables, function tools and the hooks fish calls.
+
+var PRIVATE = false      // fish --private: history isn't saved
+var LOGIN = false        // started as a login shell (-l)
+var DIR_NAV = false      // prevd/nextd/popd move without touching the history
+var IN_NOT_FOUND = false
+var BLOCKED = false      // `block`: events wait until `block -e`
+var BLOCKED_EVENTS = []
+
+// ---- functions: definition, inherited variables, events ----
+
+fn define_function(n) {
+    if len(n.inherit ?? []) > 0 {
+        var iv = {}
+        for v in n.inherit {
+            let x = var_lookup(v)
+            if x != null {
+                iv[v] = x
+            }
+        }
+        n.inherited = iv
+    }
+    for e in n.events ?? [] {
+        if e.starts_with("sig:") and e[4:] in SIGNALS {
+            os.trap(SIGNALS[e[4:]], "catch")
+        }
+    }
+    FUNCS[n.name] = n
+}
+
+// the text of a function as it was written, or null
+fn func_source(name) {
+    if not (name in FUNCS) and not try_autoload(name) {
+        return null
+    }
+    return FUNCS[name].src ?? null
+}
+
+fn builtin_block(argv) {
+    if len(argv) > 1 and (argv[1] == "-e" or argv[1] == "--erase") {
+        BLOCKED = false
+        let q = BLOCKED_EVENTS
+        BLOCKED_EVENTS = []
+        for t in q {
+            emit_event(t)
+        }
+        return 0
+    }
+    BLOCKED = true
+    return 0
+}
+
+// ---- exec, wait, bg, disown ----
+
+fn builtin_exec(argv) {
+    if len(argv) < 2 {
+        return 0
+    }
+    if len(OUTBUF) > 0 or len(INPUT) > 0 {
+        // inside a capture or a pipe: run it, then end this shell
+        let st = run_external([argv[1:]], [])
+        FLAGS.exit = true
+        FLAGS.code = st
+        return st
+    }
+    cleanup_all_psub()
+    let e = os.exec(argv[1:])
+    raw_mode(false)
+    err("exec: ${argv[1]}: ${e}")
+    return e.lower().index_of("no such file") >= 0 ? 127 : 126
+}
+
+// which job an argument names: %N, a pid, or a command name; the newest
+// job with no argument. -1 when none matches.
+fn job_index(cmd, spec) {
+    if len(JOBS) == 0 {
+        return -1
+    }
+    if spec == null {
+        return len(JOBS) - 1
+    }
+    if spec.starts_with("%") {
+        try {
+            let n = parse_int(spec[1:])
+            return n >= 1 and n <= len(JOBS) ? n - 1 : -1
+        } catch e {
+            return -1
+        }
+    }
+    var i = 0
+    for j in JOBS {
+        if str(j.pgid) == spec or j.cmd == spec or j.cmd.starts_with(spec + " ") {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn job_done(j, status) {
+    j.state = "done"
+    emit_event("exit:" + str(j.pgid))
+    var_set("status_last_job", [str(status)], "global")
+}
+
+fn builtin_wait(argv) {
+    var specs = []
+    var any = false
+    for a in argv[1:] {
+        if a == "-n" or a == "--any" {
+            any = true
+        } else {
+            specs.push(a)
+        }
+    }
+    var targets = []
+    if len(specs) == 0 {
+        targets = [j for j in JOBS if j.state != "done"]
+    } else {
+        for s in specs {
+            let k = job_index("wait", s)
+            if k < 0 {
+                err("wait: ${s}: no such job")
+                continue
+            }
+            targets.push(JOBS[k])
+        }
+    }
+    var st = 0
+    for j in targets {
+        let r = os.wait(j.pgid)
+        st = r.status
+        job_done(j, st)
+        if any {
+            break
+        }
+    }
+    JOBS = [j for j in JOBS if j.state != "done"]
+    return st
+}
+
+fn builtin_bg(argv) {
+    let k = job_index("bg", len(argv) > 1 ? argv[1] : null)
+    if k < 0 {
+        err(len(JOBS) == 0 ? "bg: no jobs" : "bg: ${argv[1]}: no such job")
+        return 1
+    }
+    let j = JOBS[k]
+    os.kill(-j.pgid, SIGNALS["CONT"])
+    j.state = "running"
+    os.ewrite("Send job ${k + 1} '${j.cmd}' to background\n")
+    return 0
+}
+
+fn builtin_disown(argv) {
+    let specs = len(argv) > 1 ? argv[1:] : [null]
+    var st = 0
+    for s in specs {
+        let k = job_index("disown", s)
+        if k < 0 {
+            err(len(JOBS) == 0 ? "disown: no jobs" : "disown: ${s}: no such job")
+            st = 1
+            continue
+        }
+        let j = JOBS[k]
+        if j.state == "stopped" {
+            os.kill(-j.pgid, SIGNALS["CONT"])
+        }
+        j.state = "disowned"
+    }
+    JOBS = [j for j in JOBS if j.state != "disowned"]
+    return st
+}
+
+// fg %N or fg PID, as well as plain fg
+fn builtin_fg2(argv) {
+    let k = job_index("fg", len(argv) > 1 ? argv[1] : null)
+    if k < 0 {
+        err(len(JOBS) == 0 ? "fg: no jobs" : "fg: ${argv[1]}: no such job")
+        return 1
+    }
+    let j = JOBS[k]
+    JOBS = [x for x in JOBS if x.pgid != j.pgid]
+    os.ewrite("Send job ${k + 1} '${j.cmd}' to foreground\n")
+    let r = os.foreground(j.pgid)
+    if r.stopped {
+        j.state = "stopped"
+        JOBS.push(j)
+    } else {
+        emit_event("exit:" + str(j.pgid))
+    }
+    return r.status
+}
+
+// ---- umask and ulimit ----
+
+fn octal_text(n, width) {
+    var s = ""
+    var x = n
+    while x > 0 {
+        s = str(x % 8) + s
+        x = floor(x / 8)
+    }
+    while len(s) < width {
+        s = "0" + s
+    }
+    return s
+}
+
+fn parse_octal(s) {
+    if s == "" {
+        return null
+    }
+    var n = 0
+    for c in s.chars() {
+        if c < "0" or c > "7" {
+            return null
+        }
+        n = n * 8 + int(c)
+    }
+    return n
+}
+
+const PERM_BITS = {r: 4, w: 2, x: 1}
+const WHO_SHIFT = {u: 64, g: 8, o: 1}
+
+fn perms_text(allowed, shift) {
+    let p = floor(allowed / shift) % 8
+    var s = ""
+    for kv in [["r", 4], ["w", 2], ["x", 1]] {
+        if bitop("&", p, kv[1]) != 0 {
+            s = s + kv[0]
+        }
+    }
+    return s
+}
+
+// u=rwx,g+w,o-x applied to the current permissions; null if it's malformed
+fn symbolic_umask(spec, mask) {
+    var allowed = 511 - mask
+    for clause in spec.split(",") {
+        var who = []
+        var i = 0
+        let cs = clause.chars()
+        while i < len(cs) and cs[i] in ["u", "g", "o", "a"] {
+            if cs[i] == "a" {
+                who = who + ["u", "g", "o"]
+            } else {
+                who.push(cs[i])
+            }
+            i += 1
+        }
+        if len(who) == 0 {
+            who = ["u", "g", "o"]
+        }
+        if i >= len(cs) or not (cs[i] in ["=", "+", "-"]) {
+            return null
+        }
+        let op = cs[i]
+        var bits = 0
+        for c in cs[i + 1:] {
+            if not (c in PERM_BITS) {
+                return null
+            }
+            bits = bitop("|", bits, PERM_BITS[c])
+        }
+        for w in who {
+            let sh = WHO_SHIFT[w]
+            let b = bits * sh
+            if op == "=" {
+                allowed = bitop("|", allowed - bitop("&", allowed, 7 * sh), b)
+            } elif op == "+" {
+                allowed = bitop("|", allowed, b)
+            } else {
+                allowed = allowed - bitop("&", allowed, b)
+            }
+        }
+    }
+    return 511 - allowed
+}
+
+fn builtin_umask(argv) {
+    var sym = false
+    var args = []
+    for a in argv[1:] {
+        if a == "-S" or a == "--symbolic" {
+            sym = true
+        } elif a == "-p" or a == "--as-command" {
+            continue
+        } else {
+            args.push(a)
+        }
+    }
+    let mask = os.umask()
+    if len(args) == 0 {
+        if sym {
+            let allowed = 511 - mask
+            outl("u=" + perms_text(allowed, 64) + ",g=" + perms_text(allowed, 8) + ",o=" + perms_text(allowed, 1))
+        } else {
+            outl(octal_text(mask, 4))
+        }
+        return 0
+    }
+    var m = parse_octal(args[0])
+    if m == null {
+        m = symbolic_umask(args[0], mask)
+    }
+    if m == null or m > 511 {
+        err("umask: ${args[0]}: invalid mask")
+        return 1
+    }
+    os.umask(m)
+    return 0
+}
+
+// [flag, resource, description, unit (bytes per shown number)]
+const ULIMITS = [
+    ["c", "core", "Maximum size of core files created", 1024],
+    ["d", "data", "Maximum size of a process's data segment", 1024],
+    ["f", "fsize", "Maximum size of files created by the shell", 1024],
+    ["l", "memlock", "Maximum size that may be locked into memory", 1024],
+    ["m", "rss", "Maximum resident set size", 1024],
+    ["n", "nofile", "Maximum number of open file descriptors", 1],
+    ["s", "stack", "Maximum stack size", 1024],
+    ["t", "cpu", "Maximum amount of CPU time in seconds", 1],
+    ["u", "nproc", "Maximum number of processes available to current user", 1],
+    ["v", "as", "Maximum amount of virtual memory available to each process", 1024]
+]
+
+const ULIMIT_LONG = {"--core-size": "c", "--data-size": "d", "--file-size": "f", "--lock-size": "l",
+                     "--resident-set-size": "m", "--file-descriptor-count": "n", "--stack-size": "s",
+                     "--cpu-time": "t", "--process-count": "u", "--virtual-memory-size": "v"}
+
+fn limit_text(v, unit) {
+    return v < 0 ? "unlimited" : str(floor(v / unit))
+}
+
+fn builtin_ulimit(argv) {
+    var soft = false
+    var hard = false
+    var all = false
+    var which = ULIMITS[2]
+    var val = null
+    for a in argv[1:] {
+        if a == "--soft" {
+            soft = true
+        } elif a == "--hard" {
+            hard = true
+        } elif a == "--all" {
+            all = true
+        } elif a in ULIMIT_LONG {
+            which = [u for u in ULIMITS if u[0] == ULIMIT_LONG[a]][0]
+        } elif a.starts_with("-") and len(a) > 1 {
+            for c in a[1:].chars() {
+                if c == "S" {
+                    soft = true
+                } elif c == "H" {
+                    hard = true
+                } elif c == "a" {
+                    all = true
+                } else {
+                    let m = [u for u in ULIMITS if u[0] == c]
+                    if len(m) == 0 {
+                        err("ulimit: -${c}: unknown option")
+                        return 2
+                    }
+                    which = m[0]
+                }
+            }
+        } else {
+            val = a
+        }
+    }
+    if all {
+        for u in ULIMITS {
+            let r = os.rlimit(u[1])
+            let unit = u[3] == 1024 ? "kB, " : ""
+            outl(pad_right(u[2], 60) + " (${unit}-${u[0]}) " + limit_text(hard ? r.hard : r.soft, u[3]))
+        }
+        return 0
+    }
+    let r = os.rlimit(which[1])
+    if val == null {
+        outl(limit_text(hard ? r.hard : r.soft, which[3]))
+        return 0
+    }
+    var n = -1
+    if val == "hard" {
+        n = r.hard
+    } elif val == "soft" {
+        n = r.soft
+    } elif val != "unlimited" {
+        try {
+            n = parse_int(val) * which[3]
+        } catch e {
+            err("ulimit: ${val}: invalid limit")
+            return 1
+        }
+    }
+    let e = os.rlimit(which[1], soft or not hard ? n : null, hard or not soft ? n : null)
+    if e != null {
+        err("ulimit: ${e}")
+        return 1
+    }
+    return 0
+}
+
+fn pad_right(s, w) {
+    return len(s) >= w ? s : s + " " * (w - len(s))
+}
+
+fn builtin_realpath(argv) {
+    var nosym = false
+    var st = 0
+    for a in argv[1:] {
+        if a == "-s" or a == "--no-symlinks" {
+            nosym = true
+            continue
+        }
+        let full = a.starts_with("/") ? a : os.cwd() + "/" + a
+        let r = nosym ? normalize_path(full) : os.realpath(a)
+        if r == null {
+            err("realpath: ${a}: No such file or directory")
+            st = 1
+        } else {
+            outl(r)
+        }
+    }
+    return st
+}
+
+// ---- directory history: dirprev, dirnext, dirstack ----
+
+fn note_dir_change(old) {
+    if DIR_NAV {
+        return
+    }
+    var prev = var_lookup("dirprev") ?? []
+    prev.push(old)
+    while len(prev) > 25 {
+        prev = prev[1:]
+    }
+    var_set("dirprev", prev, "global")
+    var_set("dirnext", [], "global")
+}
+
+fn cd_quiet(dir) {
+    DIR_NAV = true
+    let st = builtin_cd(["cd", dir])
+    DIR_NAV = false
+    return st
+}
+
+// prevd / nextd: move back or forward N steps in the history
+fn dir_step(argv, back) {
+    let name = back ? "prevd" : "nextd"
+    var n = 1
+    var list = false
+    for a in argv[1:] {
+        if a == "-l" or a == "--list" {
+            list = true
+        } else {
+            try {
+                n = parse_int(a)
+            } catch e {
+                err("${name}: ${a}: not a number")
+                return 1
+            }
+        }
+    }
+    var prev = var_lookup("dirprev") ?? []
+    var next = var_lookup("dirnext") ?? []
+    var moved = 0
+    var target = null
+    while moved < n {
+        let src_list = back ? prev : next
+        if len(src_list) == 0 {
+            break
+        }
+        let d = src_list[-1]
+        if back {
+            prev = prev[:-1]
+            next.push(target ?? os.cwd())
+        } else {
+            next = next[:-1]
+            prev.push(target ?? os.cwd())
+        }
+        target = d
+        moved += 1
+    }
+    if target == null {
+        err("${name}: hit end of history")
+        return 1
+    }
+    if cd_quiet(target) != 0 {
+        return 1
+    }
+    var_set("dirprev", prev, "global")
+    var_set("dirnext", next, "global")
+    if list {
+        builtin_dirh(["dirh"])
+    }
+    return 0
+}
+
+fn builtin_prevd(argv) {
+    return dir_step(argv, true)
+}
+
+fn builtin_nextd(argv) {
+    return dir_step(argv, false)
+}
+
+fn tilde(d) {
+    let h = os.home()
+    return d == h ? "~" : d.starts_with(h + "/") ? "~" + d[len(h):] : d
+}
+
+fn builtin_dirh(argv) {
+    let prev = var_lookup("dirprev") ?? []
+    let next = var_lookup("dirnext") ?? []
+    var i = len(prev)
+    for d in prev {
+        outl(pad_left(str(i), 2) + ") " + tilde(d))
+        i -= 1
+    }
+    let tty = os.isatty(1) and len(OUTBUF) == 0
+    outl("    " + (tty ? "\e[1m" : "") + tilde(os.cwd()) + (tty ? "\e[0m" : ""))
+    i = 1
+    var k = len(next) - 1
+    while k >= 0 {
+        outl(pad_left(str(i), 2) + ") " + tilde(next[k]))
+        i += 1
+        k -= 1
+    }
+    return 0
+}
+
+fn pad_left(s, w) {
+    return len(s) >= w ? s : " " * (w - len(s)) + s
+}
+
+// recent directories, newest first, each once
+fn recent_dirs() {
+    var seen = {}
+    var out = []
+    let prev = var_lookup("dirprev") ?? []
+    var i = len(prev) - 1
+    while i >= 0 {
+        let d = prev[i]
+        if not (d in seen) and d != os.cwd() {
+            seen[d] = true
+            out.push(d)
+        }
+        i -= 1
+    }
+    return out
+}
+
+fn builtin_cdh(argv) {
+    let dirs = recent_dirs()
+    if len(argv) > 1 {
+        let a = argv[1]
+        try {
+            let n = parse_int(a)
+            if n >= 1 and n <= len(dirs) {
+                return builtin_cd(["cd", dirs[n - 1]])
+            }
+        } catch e {
+            return builtin_cd(["cd", a])
+        }
+        err("cdh: ${a}: not in the history")
+        return 1
+    }
+    if len(dirs) == 0 {
+        err("cdh: no previous directories")
+        return 1
+    }
+    var i = len(dirs)
+    while i >= 1 {
+        os.ewrite(pad_left(str(i), 2) + ") " + tilde(dirs[i - 1]) + "\n")
+        i -= 1
+    }
+    if not os.isatty(0) or not INTERACTIVE {
+        return 0
+    }
+    os.ewrite("Select directory by number: ")
+    let ans = os.read_line()
+    if ans == null or ans.trim() == "" {
+        return 1
+    }
+    try {
+        let n = parse_int(ans.trim())
+        if n >= 1 and n <= len(dirs) {
+            return builtin_cd(["cd", dirs[n - 1]])
+        }
+    } catch e {
+    }
+    err("cdh: ${ans.trim()}: not a choice")
+    return 1
+}
+
+fn builtin_pushd(argv) {
+    var stack = var_lookup("dirstack") ?? []
+    let here = os.cwd()
+    if len(argv) < 2 {
+        if len(stack) == 0 {
+            err("pushd: no other directory")
+            return 1
+        }
+        let top = stack[0]
+        if builtin_cd(["cd", top]) != 0 {
+            return 1
+        }
+        stack[0] = here
+    } else {
+        let a = argv[1]
+        if (a.starts_with("+") or a.starts_with("-")) and len(a) > 1 {
+            // rotate: +N counts from the left of `dirs`, -N from the right
+            let all = [here] + stack
+            var n = 0
+            try {
+                n = parse_int(a[1:])
+            } catch e {
+                err("pushd: ${a}: bad argument")
+                return 1
+            }
+            if n >= len(all) {
+                err("pushd: ${a}: directory stack isn't that deep")
+                return 1
+            }
+            let k = a[0] == "+" ? n : len(all) - 1 - n
+            let rot = all[k:] + all[:k]
+            if builtin_cd(["cd", rot[0]]) != 0 {
+                return 1
+            }
+            stack = rot[1:]
+        } else {
+            if builtin_cd(["cd", a]) != 0 {
+                return 1
+            }
+            stack = [here] + stack
+        }
+    }
+    var_set("dirstack", stack, "global")
+    return builtin_dirs(["dirs"])
+}
+
+fn builtin_popd(argv) {
+    let stack = var_lookup("dirstack") ?? []
+    if len(stack) == 0 {
+        err("popd: directory stack empty")
+        return 1
+    }
+    if builtin_cd(["cd", stack[0]]) != 0 {
+        return 1
+    }
+    var_set("dirstack", stack[1:], "global")
+    return builtin_dirs(["dirs"])
+}
+
+fn builtin_dirs(argv) {
+    if len(argv) > 1 and argv[1] == "-c" {
+        var_set("dirstack", [], "global")
+        return 0
+    }
+    outl(join([tilde(d) for d in [os.cwd()] + (var_lookup("dirstack") ?? [])], " "))
+    return 0
+}
+
+// ---- universal variables ----
+//
+// `set -U` values live in ~/.local/share/spire/universal_variables, in the
+// format of fish's own fish_variables, which is read too (but not written:
+// fish owns it), so values set in fish show up here.
+
+var UNIVERSAL = {}       // name -> {vals, exp}
+var UV_ERASED = {}       // fish's names erased here
+
+fn universal_path() {
+    return os.home() + "/.local/share/spire/universal_variables"
+}
+
+fn uv_hex(c) {
+    let i = "0123456789abcdef".index_of(c.lower())
+    return i
+}
+
+fn uv_unescape(s) {
+    let cs = s.chars()
+    var o = ""
+    var i = 0
+    while i < len(cs) {
+        if cs[i] == "\\" and i + 1 < len(cs) {
+            let e = cs[i + 1]
+            let width = e == "x" ? 2 : e == "u" ? 4 : e == "U" ? 8 : 0
+            if width > 0 and i + 2 + width <= len(cs) {
+                var n = 0
+                var ok = true
+                for c in cs[i + 2:i + 2 + width] {
+                    let h = uv_hex(c)
+                    if h < 0 {
+                        ok = false
+                        break
+                    }
+                    n = n * 16 + h
+                }
+                if ok {
+                    o = o + os.chr(n)
+                    i += 2 + width
+                    continue
+                }
+            }
+            o = o + e
+            i += 2
+            continue
+        }
+        o = o + cs[i]
+        i += 1
+    }
+    return o
+}
+
+fn uv_escape(s) {
+    var o = ""
+    for c in s.chars() {
+        let n = os.ord(c)
+        if c == "\\" or n < 32 or n == 127 {
+            let h = "0123456789abcdef"
+            o = o + "\\x" + h[floor(n / 16)] + h[n % 16]
+        } else {
+            o = o + c
+        }
+    }
+    return o
+}
+
+// one file's entries: name -> {vals, exp}, plus erased names
+fn read_uv_file(path) {
+    var vars = {}
+    var erased = {}
+    let t = os.read_file(path)
+    if t == null {
+        return [vars, erased]
+    }
+    for line in t.split("\n") {
+        var rest = ""
+        var exp = false
+        if line.starts_with("SETUVAR --export ") {
+            rest = line[17:]
+            exp = true
+        } elif line.starts_with("SETUVAR ") {
+            rest = line[8:]
+        } elif line.starts_with("SET_EXPORT ") {
+            rest = line[11:]
+            exp = true
+        } elif line.starts_with("SET ") {
+            rest = line[4:]
+        } elif line.starts_with("ERASEUVAR ") {
+            erased[line[10:].trim()] = true
+            continue
+        } else {
+            continue
+        }
+        let c = rest.index_of(":")
+        if c <= 0 {
+            continue
+        }
+        let raw = rest[c + 1:]
+        let vals = raw == "" ? [] : [uv_unescape(v) for v in raw.split("\\x1e")]
+        vars[rest[:c]] = {vals: vals, exp: exp}
+    }
+    return [vars, erased]
+}
+
+fn load_universal() {
+    let fish = read_uv_file(fish_dir() + "/fish_variables")
+    let mine = read_uv_file(universal_path())
+    UV_ERASED = mine[1]
+    for (k, v) in items(fish[0]) {
+        if not k.starts_with("__") and not (k in UV_ERASED) {
+            UNIVERSAL[k] = v
+        }
+    }
+    for (k, v) in items(mine[0]) {
+        UNIVERSAL[k] = v
+    }
+    for (k, v) in items(UNIVERSAL) {
+        if not (k in GLOBALS) {
+            GLOBALS[k] = v.vals
+            if v.exp {
+                var_export(k)
+            }
+        }
+    }
+    apply_user_paths()
+}
+
+fn save_universal() {
+    var lines = ["# This file contains Spire's universal variables (set -U).", "# VERSION: 3.0"]
+    let fish = read_uv_file(fish_dir() + "/fish_variables")[0]
+    for k in keys(UNIVERSAL).sort() {
+        let v = UNIVERSAL[k]
+        let f = fish[k] ?? null
+        if f != null and f.vals == v.vals and f.exp == v.exp {
+            continue // still fish's value: nothing of Spire's to keep
+        }
+        lines.push("SETUVAR " + (v.exp ? "--export " : "") + k + ":" + join([uv_escape(x) for x in v.vals], "\\x1e"))
+    }
+    for k in keys(UV_ERASED).sort() {
+        lines.push("ERASEUVAR " + k)
+    }
+    os.mkdir(os.home() + "/.local/share/spire")
+    os.write_file(universal_path(), join(lines, "\n") + "\n")
+}
+
+fn uv_store(name, export) {
+    let v = var_lookup(name) ?? []
+    let old = UNIVERSAL[name] ?? null
+    UNIVERSAL[name] = {vals: v, exp: export or (old != null and old.exp) or (name in EXPORTED)}
+    if name in UV_ERASED {
+        remove(UV_ERASED, name)
+    }
+    save_universal()
+}
+
+fn uv_erase(name) {
+    if not (name in UNIVERSAL) {
+        return false
+    }
+    remove(UNIVERSAL, name)
+    UV_ERASED[name] = true
+    save_universal()
+    return true
+}
+
+fn print_universal() {
+    for k in keys(UNIVERSAL).sort() {
+        outl(k + " " + join([shell_quote(x) for x in UNIVERSAL[k].vals], " "))
+    }
+    return 0
+}
+
+// $fish_user_paths go in front of $PATH, as fish does
+var LAST_USER_PATHS = []
+
+fn apply_user_paths() {
+    let up = var_lookup("fish_user_paths") ?? []
+    if len(up) == 0 and len(LAST_USER_PATHS) == 0 {
+        return
+    }
+    let cur = (var_get1("PATH") ?? "").split(":")
+    var rest = [p for p in cur if p != "" and not (p in LAST_USER_PATHS) and not (p in up)]
+    LAST_USER_PATHS = up
+    GLOBALS["PATH"] = [join(up + rest, ":")]
+    var_export("PATH")
+}
+
+// ---- hooks fish calls ----
+
+fn has_func(name) {
+    return name in FUNCS or try_autoload(name)
+}
+
+// command not found: fish_command_not_found when the user defines it
+fn not_found_argv(argv) {
+    if not IN_NOT_FOUND and has_func("fish_command_not_found") {
+        IN_NOT_FOUND = true
+        call_function(FUNCS["fish_command_not_found"], ["fish_command_not_found"] + argv)
+        IN_NOT_FOUND = false
+        return 127
+    }
+    return not_found(argv[0])
+}
+
+// whether a line goes into the history at all
+fn history_wanted(line) {
+    if has_func("fish_should_add_to_history") {
+        let saved = STATUS
+        OUTBUF.push("")
+        let st = call_function(FUNCS["fish_should_add_to_history"], ["fish_should_add_to_history", line])
+        OUTBUF.pop()
+        STATUS = saved
+        return st == 0
+    }
+    return true
+}
+
+fn is_private() {
+    let v = var_lookup("fish_private_mode")
+    return PRIVATE or (v != null and len(v) > 0 and v[0] != "" and v[0] != "0")
+}
+
+// the terminal title: fish_title's output, or the command and directory
+fn set_title(cmd) {
+    if not INTERACTIVE or not os.isatty(1) {
+        return
+    }
+    let term = os.getenv("TERM") ?? ""
+    if term == "dumb" or term == "linux" {
+        return
+    }
+    let saved = STATUS
+    OUTBUF.push("")
+    if has_func("fish_title") {
+        call_function(FUNCS["fish_title"], ["fish_title"] + (cmd != null ? [cmd] : []))
+    } else {
+        if cmd != null {
+            out(cmd.trim().split(" ")[0] + " ")
+        }
+        builtin_prompt_pwd(["prompt_pwd"])
+    }
+    let t = OUTBUF.pop()
+    STATUS = saved
+    var clean = ""
+    for c in t.replace("\n", " ").trim().chars() {
+        if os.ord(c) >= 32 and os.ord(c) != 127 {
+            clean = clean + c
+        }
+    }
+    os.write("\e\\\e]0;" + clean + "\a")
+}
+
+// fish_mode_prompt goes before the prompt when it's defined
+fn mode_prompt() {
+    if not ("fish_mode_prompt" in FUNCS) and not try_autoload("fish_mode_prompt") {
+        return ""
+    }
+    OUTBUF.push("")
+    call_function(FUNCS["fish_mode_prompt"], ["fish_mode_prompt"])
+    return OUTBUF.pop()
+}
+
+// ---- function tools: funcsave, funced, vared, functions NAME ----
+
+fn builtin_funcsave(argv) {
+    var quiet = false
+    var dir = fish_dir() + "/functions"
+    var names = []
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "-q" or a == "--quiet" {
+            quiet = true
+        } elif (a == "-d" or a == "--directory") and i + 1 < len(argv) {
+            dir = argv[i + 1]
+            i += 1
+        } else {
+            names.push(a)
+        }
+        i += 1
+    }
+    if len(names) == 0 {
+        err("funcsave: expected a function name")
+        return 2
+    }
+    os.mkdir(dir)
+    var st = 0
+    for n in names {
+        let src = func_source(n)
+        if src == null {
+            err(n in FUNCS ? "funcsave: ${n}: its source isn't known" : "funcsave: ${n}: no such function")
+            st = 1
+            continue
+        }
+        let p = dir + "/" + n + ".fish"
+        if not os.write_file(p, src + "\n") {
+            err("funcsave: can't write ${p}")
+            st = 1
+            continue
+        }
+        if not quiet {
+            outl("funcsave: wrote " + p)
+        }
+    }
+    return st
+}
+
+fn editor_argv(explicit) {
+    for e in [explicit, var_get1("VISUAL"), var_get1("EDITOR")] {
+        if e != null and e.trim() != "" {
+            return [w for w in e.trim().split(" ") if w != ""]
+        }
+    }
+    for e in ["nano", "vim", "vi"] {
+        if os.which(e) != null {
+            return [e]
+        }
+    }
+    return null
+}
+
+fn builtin_funced(argv) {
+    var save = false
+    var ed = null
+    var name = null
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "-s" or a == "--save" {
+            save = true
+        } elif (a == "-e" or a == "--editor") and i + 1 < len(argv) {
+            ed = argv[i + 1]
+            i += 1
+        } elif a == "-i" or a == "--interactive" {
+            ed = null
+        } else {
+            name = a
+        }
+        i += 1
+    }
+    if name == null {
+        err("funced: expected a function name")
+        return 2
+    }
+    var src = func_source(name)
+    if src == null {
+        if name in FUNCS {
+            err("funced: ${name}: its source isn't known")
+            return 1
+        }
+        src = "function ${name}\n\nend"
+    }
+    let cmd = editor_argv(ed)
+    if cmd == null {
+        err("funced: no editor found; set \$EDITOR")
+        return 1
+    }
+    let tmp = "/tmp/spire-funced-${os.pid()}-${name}.fish"
+    os.write_file(tmp, src + "\n")
+    var st = 1
+    loop {
+        if run_external([cmd + [tmp]], []) != 0 {
+            break
+        }
+        let t = os.read_file(tmp) ?? ""
+        let r = parse_program(t)
+        if r.status == "ok" {
+            run_node(r.node)
+            st = name in FUNCS ? 0 : 1
+            break
+        }
+        err("funced: " + (r.err ?? "unexpected end of input"))
+        if not os.isatty(0) {
+            break
+        }
+        os.ewrite("Edit the function again? [Y/n] ")
+        let ans = (os.read_line() ?? "n").trim().lower()
+        if ans == "n" or ans == "no" {
+            break
+        }
+    }
+    run_external([["rm", "-f", tmp]], [])
+    if st == 0 and save {
+        return builtin_funcsave(["funcsave", name])
+    }
+    return st
+}
+
+fn builtin_vared(argv) {
+    if len(argv) != 2 {
+        err("vared: expected one variable name")
+        return 2
+    }
+    let name = argv[1]
+    let vals = var_lookup(name) ?? []
+    if len(vals) > 1 {
+        err("vared: ${name} is a list with ${len(vals)} elements; edit one with vared ${name}[N] or use set")
+        return 1
+    }
+    if not os.isatty(0) or not os.isatty(1) {
+        err("vared: needs a terminal")
+        return 1
+    }
+    let line = read_line_interactive(name + ": ", "", false, len(vals) > 0 ? vals[0] : "")
+    if line == null {
+        return 1
+    }
+    var_set(name, [line])
+    return 0
+}
+
+// ---- small fish functions ----
+
+fn builtin_prompt_hostname(argv) {
+    outl(os.hostname().split(".")[0])
+    return 0
+}
+
+fn builtin_prompt_login(argv) {
+    let host = os.hostname().split(".")[0]
+    let tty = os.isatty(1) and len(OUTBUF) == 0
+    let ssh = (os.getenv("SSH_TTY") ?? "") != ""
+    let user_c = tty ? (os.is_root() ? "\e[31m" : "\e[32m") : ""
+    let host_c = tty ? (ssh ? "\e[33m" : "\e[36m") : ""
+    let reset = tty ? "\e[0m" : ""
+    outl(user_c + os.user() + reset + "@" + host_c + host + reset)
+    return 0
+}
+
+fn builtin_fish_status_to_signal(argv) {
+    for a in argv[1:] {
+        var name = a
+        try {
+            let n = parse_int(a)
+            if n > 128 {
+                for (k, v) in items(SIGNALS) {
+                    if v == n - 128 {
+                        name = "SIG" + k
+                    }
+                }
+            }
+        } catch e {
+        }
+        outl(name)
+    }
+    return 0
+}
+
+fn clipboard_cmd(copy) {
+    let wayland = (os.getenv("WAYLAND_DISPLAY") ?? "") != ""
+    if wayland and os.which(copy ? "wl-copy" : "wl-paste") != null {
+        return copy ? ["wl-copy"] : ["wl-paste", "-n"]
+    }
+    if os.which("xclip") != null {
+        return copy ? ["xclip", "-selection", "clipboard"] : ["xclip", "-selection", "clipboard", "-o"]
+    }
+    if os.which("xsel") != null {
+        return copy ? ["xsel", "--clipboard", "--input"] : ["xsel", "--clipboard", "--output"]
+    }
+    if os.which(copy ? "pbcopy" : "pbpaste") != null {
+        return [copy ? "pbcopy" : "pbpaste"]
+    }
+    return null
+}
+
+fn builtin_fish_clipboard_copy(argv) {
+    let c = clipboard_cmd(true)
+    if c == null {
+        err("fish_clipboard_copy: no clipboard program (wl-copy, xclip, xsel or pbcopy)")
+        return 1
+    }
+    var text = len(argv) > 1 ? join(argv[1:], " ") : stdin_text()
+    if text == null and EDIT != null {
+        text = EDIT.buf
+    }
+    INPUT.push(text ?? "")
+    let st = run_external([c], [])
+    INPUT.pop()
+    return st
+}
+
+fn builtin_fish_clipboard_paste(argv) {
+    let c = clipboard_cmd(false)
+    if c == null {
+        err("fish_clipboard_paste: no clipboard program (wl-paste, xclip, xsel or pbpaste)")
+        return 1
+    }
+    return run_external([c], [])
+}
+
+fn builtin_open(argv) {
+    let opener = os.which("xdg-open") != null ? "xdg-open" : os.which("open") != null ? "open" : null
+    if opener == null {
+        err("open: no xdg-open found")
+        return 1
+    }
+    var st = 0
+    for a in argv[1:] {
+        os.run([[opener, a]], {background: true})
+    }
+    return st
+}
+
+fn builtin_suspend(argv) {
+    if LOGIN and not ("--force" in argv or "-f" in argv) {
+        err("suspend: can't suspend a login shell (use --force)")
+        return 1
+    }
+    raw_mode(false)
+    os.kill(os.pid(), 19)
+    return 0
+}
+
+// argparse option specs: fish_opt -s h -l help -> h/help
+fn builtin_fish_opt(argv) {
+    var short = ""
+    var long = ""
+    var long_only = false
+    var suffix = ""
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if (a == "-s" or a == "--short") and i + 1 < len(argv) {
+            short = argv[i + 1]
+            i += 1
+        } elif (a == "-l" or a == "--long") and i + 1 < len(argv) {
+            long = argv[i + 1]
+            i += 1
+        } elif a == "--long-only" {
+            long_only = true
+        } elif a == "-r" or a == "--required-val" {
+            suffix = "="
+        } elif a == "-o" or a == "--optional-val" {
+            suffix = "=?"
+        } elif a == "--multiple-vals" {
+            suffix = "=+"
+        }
+        i += 1
+    }
+    if short == "" and long == "" {
+        err("fish_opt: needs -s or -l")
+        return 1
+    }
+    var spec = short
+    if long != "" {
+        spec = short == "" ? long : short + (long_only ? "-" : "/") + long
+    }
+    outl(spec + suffix)
+    return 0
+}

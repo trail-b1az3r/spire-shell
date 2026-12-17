@@ -24,6 +24,9 @@ fn builtin_cd(argv) {
     }
     var_set("OLDPWD", [old], "global")
     var_export("OLDPWD")
+    if old != os.cwd() {
+        note_dir_change(old)
+    }
     os.setenv("PWD", os.cwd())
     emit_event("var:PWD")
     return 0
@@ -132,6 +135,8 @@ fn builtin_set(argv) {
         return bash_set(argv)
     }
     var scope = "auto"
+    var universal = false
+    var unexport = false
     var export = false
     var erase = false
     var query = false
@@ -139,16 +144,24 @@ fn builtin_set(argv) {
     var prepend = false
     var i = 1
     while i < len(argv) and argv[i].starts_with("-") and len(argv[i]) > 1 {
-        let o = argv[i]
+        var o = argv[i]
         if o == "--" {
             i += 1
             break
         }
+        if o.starts_with("--") {
+            o = "-" + (SET_LONG[o] ?? "")
+        }
         for c in o[1:].chars() {
-            if c == "l" {
+            if c == "l" or c == "f" {
                 scope = "local"
-            } elif c == "g" or c == "U" {
+            } elif c == "g" {
                 scope = "global"
+            } elif c == "U" {
+                scope = "global"
+                universal = true
+            } elif c == "u" {
+                unexport = true
             } elif c == "x" {
                 export = true
             } elif c == "e" {
@@ -164,6 +177,9 @@ fn builtin_set(argv) {
         i += 1
     }
     if i >= len(argv) {
+        if universal and not erase and not query {
+            return print_universal()
+        }
         return erase or query ? 1 : 0
     }
     if query {
@@ -205,15 +221,19 @@ fn builtin_set(argv) {
             j += 1
         }
         var_set(name, cur, scope)
-        if export {
-            var_export(name)
-        }
+        set_finish(name, export, unexport, universal)
         return 0
     }
     if erase {
         var st = 0
         for n in argv[i:] {
-            if not var_erase(n) {
+            let was_uv = uv_erase(n)
+            if universal {
+                if not was_uv {
+                    st = 1
+                }
+                var_erase(n)
+            } elif not var_erase(n) and not was_uv {
                 st = 1
             }
         }
@@ -226,10 +246,24 @@ fn builtin_set(argv) {
     }
     // PATH-like values given as one "a:b:c" word stay a single entry
     var_set(name, vals, scope)
+    set_finish(name, export, unexport, universal)
+    return 0
+}
+
+const SET_LONG = {"--local": "l", "--function": "f", "--global": "g", "--universal": "U", "--export": "x",
+                  "--unexport": "u", "--erase": "e", "--query": "q", "--append": "a", "--prepend": "p"}
+
+fn set_finish(name, export, unexport, universal) {
     if export {
         var_export(name)
     }
-    return 0
+    if unexport and name in EXPORTED {
+        remove(EXPORTED, name)
+        os.unsetenv(name)
+    }
+    if universal {
+        uv_store(name, export)
+    }
 }
 
 fn builtin_export(argv) {
@@ -496,6 +530,21 @@ fn builtin_functions(argv) {
     if len(argv) > 2 and (argv[1] == "-q" or argv[1] == "--query") {
         return all([n in FUNCS or try_autoload(n) for n in argv[2:]]) ? 0 : 1
     }
+    if len(argv) > 1 and not argv[1].starts_with("-") {
+        var st = 0
+        for n in argv[1:] {
+            let src = func_source(n)
+            if src == null {
+                if not (n in FUNCS) {
+                    err("functions: ${n}: no such function")
+                }
+                st = 1
+                continue
+            }
+            outl(src)
+        }
+        return st
+    }
     for n in keys(FUNCS).sort() {
         let d = FUNCS[n].desc
         outl(n + (d != "" ? "\e[90m  - ${d}\e[0m" : ""))
@@ -509,7 +558,31 @@ fn builtin_status(argv) {
         return INTERACTIVE ? 0 : 1
     }
     if sub == "is-login" {
+        return LOGIN ? 0 : 1
+    }
+    if sub == "is-full-job-control" or sub == "is-interactive-job-control" {
+        return INTERACTIVE ? 0 : 1
+    }
+    if sub == "is-no-job-control" or sub == "is-block" or sub == "is-breakpoint" {
         return 1
+    }
+    if sub == "job-control" {
+        return 0
+    }
+    if sub == "fish-path" {
+        outl(os.which("spire") ?? "spire")
+        return 0
+    }
+    if sub == "current-function" or sub == "function" {
+        outl(len(FN_STACK) > 0 ? FN_STACK[-1] : "Not a function")
+        return 0
+    }
+    if sub == "buildid" or sub == "version" {
+        outl(installed_version() ?? "unknown")
+        return 0
+    }
+    if sub == "features" {
+        return 0
     }
     if sub == "is-command-substitution" {
         return len(OUTBUF) > 0 ? 0 : 1
@@ -1051,6 +1124,7 @@ fn run_pending_traps() {
         for (k, v) in items(SIGNALS) {
             if v == num {
                 run_trap(k)
+                emit_event("sig:" + k)
             }
         }
     }
@@ -1437,7 +1511,33 @@ const BUILTINS = {
     "contains": builtin_contains,
     "string": builtin_string,
     "jobs": builtin_jobs,
-    "fg": builtin_fg,
+    "fg": builtin_fg2,
+    "bg": builtin_bg,
+    "wait": builtin_wait,
+    "disown": builtin_disown,
+    "exec": builtin_exec,
+    "umask": builtin_umask,
+    "ulimit": builtin_ulimit,
+    "realpath": builtin_realpath,
+    "prevd": builtin_prevd,
+    "nextd": builtin_nextd,
+    "dirh": builtin_dirh,
+    "cdh": builtin_cdh,
+    "pushd": builtin_pushd,
+    "popd": builtin_popd,
+    "dirs": builtin_dirs,
+    "funcsave": builtin_funcsave,
+    "funced": builtin_funced,
+    "vared": builtin_vared,
+    "block": builtin_block,
+    "prompt_hostname": builtin_prompt_hostname,
+    "prompt_login": builtin_prompt_login,
+    "fish_status_to_signal": builtin_fish_status_to_signal,
+    "fish_clipboard_copy": builtin_fish_clipboard_copy,
+    "fish_clipboard_paste": builtin_fish_clipboard_paste,
+    "open": builtin_open,
+    "suspend": builtin_suspend,
+    "fish_opt": builtin_fish_opt,
     "return": builtin_return,
     "exit": builtin_exit,
     "break": builtin_break,

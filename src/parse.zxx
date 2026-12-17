@@ -481,6 +481,7 @@ fn parse_for() {
 }
 
 fn parse_function() {
+    let src_start = tok().s ?? -1
     advance()
     if tok().t != "w" {
         return fail("expected a function name")
@@ -493,24 +494,45 @@ fn parse_function() {
     var args = []
     var desc = ""
     var events = []
+    var inherit = []
+    var noshadow = false
     while tok().t == "w" and tok().v != "{" {
-        let o = tok().v
+        var o = tok().v
         advance()
+        var val = null
+        let eq = o.index_of("=")
+        if o.starts_with("--") and eq > 0 {
+            val = o[eq + 1:]
+            o = o[:eq]
+        }
         if o == "-a" or o == "--argument-names" {
             while tok().t == "w" and not tok().v.starts_with("-") {
                 args.push(tok().v)
                 advance()
             }
-        } elif o == "-d" or o == "--description" or o == "-w" or o == "--wraps" or o == "-e" or o == "--on-event" or o == "-v" or o == "--on-variable" {
-            if tok().t == "w" {
-                if o == "-d" or o == "--description" {
-                    desc = unquote_simple(tok().v)
-                } elif o == "-e" or o == "--on-event" {
-                    events.push("event:" + tok().v)
-                } elif o == "-v" or o == "--on-variable" {
-                    events.push("var:" + tok().v)
-                }
+        } elif o == "-S" or o == "--no-scope-shadowing" {
+            noshadow = true
+        } elif o in FUNC_VALUE_OPTS {
+            if val == null and tok().t == "w" {
+                val = tok().v
                 advance()
+            }
+            if val == null {
+                continue
+            }
+            val = unquote_simple(val)
+            if o == "-d" or o == "--description" {
+                desc = val
+            } elif o == "-e" or o == "--on-event" {
+                events.push("event:" + val)
+            } elif o == "-v" or o == "--on-variable" {
+                events.push("var:" + val)
+            } elif o == "-s" or o == "--on-signal" {
+                events.push("sig:" + sig_name(val))
+            } elif o == "-j" or o == "--on-job-exit" or o == "-p" or o == "--on-process-exit" {
+                events.push("exit:" + val)
+            } elif o == "-V" or o == "--inherit-variable" {
+                inherit.push(val)
             }
         }
     }
@@ -524,8 +546,16 @@ fn parse_function() {
     if body == null or not expect_w(closer) {
         return null
     }
-    return {k: "func", name: name, body: body, args: args, desc: desc, events: events}
+    var text = null
+    if src_start >= 0 and P.pos > 0 and P.toks[P.pos - 1].e != null {
+        text = P.src[src_start:P.toks[P.pos - 1].e]
+    }
+    return {k: "func", name: name, body: body, args: args, desc: desc, events: events,
+            inherit: inherit, noshadow: noshadow, src: text}
 }
+
+const FUNC_VALUE_OPTS = ["-d", "--description", "-w", "--wraps", "-e", "--on-event", "-v", "--on-variable",
+                         "-s", "--on-signal", "-j", "--on-job-exit", "-p", "--on-process-exit", "-V", "--inherit-variable"]
 
 fn parse_paren_function(name) {
     advance()
@@ -705,7 +735,7 @@ fn parse_program_nested(src) {
 // -> {status: "ok" | "incomplete" | "error" | "empty", node, err}
 fn parse_program(src) {
     let lx = lex(src)
-    P = {toks: lx.toks, pos: 0, err: null, incomplete: false}
+    P = {toks: lx.toks, pos: 0, err: null, incomplete: false, src: src}
     if len(lx.toks) == 0 {
         return {status: lx.open ? "incomplete" : "empty", node: null, err: null}
     }

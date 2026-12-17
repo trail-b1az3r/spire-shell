@@ -49,7 +49,7 @@ fn lex(src) {
         let procsub = (c == "<" or c == ">") and i + 1 < n and cs[i + 1] == "("
         let op = procsub ? null : op_at(cs, i)
         if op != null {
-            toks.push({t: "op", v: op})
+            toks.push({t: "op", v: op, s: i, e: i + len(op)})
             i += len(op)
             if op == "\n" and len(pending) > 0 {
                 // the lines after this one are here-document bodies
@@ -91,6 +91,7 @@ fn lex(src) {
             continue
         }
         // a word
+        let ws = i
         var w = ""
         var sq = false
         var dq = false
@@ -120,7 +121,7 @@ fn lex(src) {
             w = w + d
             i += 1
         }
-        toks.push({t: "w", v: w})
+        toks.push({t: "w", v: w, s: ws, e: i})
         // the word after << is a here-doc delimiter
         if len(toks) >= 2 and toks[-2].t == "op" and (toks[-2].v == "<<" or toks[-2].v == "<<-") {
             let h = toks[-2]

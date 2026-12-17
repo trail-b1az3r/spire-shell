@@ -198,6 +198,15 @@ fn vars_import_env() {
         GLOBALS[k] = [v]
         EXPORTED[k] = true
     }
+    GLOBALS["fish_pid"] = [str(os.pid())]
+    var lvl = 0
+    try {
+        lvl = parse_int((os.getenv("SHLVL") ?? "0").trim())
+    } catch e {
+    }
+    GLOBALS["SHLVL"] = [str(lvl + 1)]
+    EXPORTED["SHLVL"] = true
+    os.setenv("SHLVL", str(lvl + 1))
     // fish scripts check these to pick features; spire follows fish 4.0
     for k in ["FISH_VERSION", "version"] {
         if not (k in GLOBALS) {

@@ -294,7 +294,7 @@ fn make_prompt() {
             right = OUTBUF.pop().replace("\n", "")
         }
         STATUS = saved
-        return [left, right]
+        return [mode_prompt() + left, right]
     }
     let arrow = STATUS == 0 ? "\e[32m" : "\e[31m"
     let left = "\e[92m" + os.user() + "\e[0m " + arrow + "❯\e[0m "
@@ -524,9 +524,11 @@ fn reverse_search(st) {
 }
 
 // reads one line; null at end of input (Ctrl-D on an empty line)
-fn read_line_interactive(left, right, animate) {
+fn read_line_interactive(left, right, animate, init = "") {
     raw_mode(true)
     var st = new_state(left, right)
+    st.buf = init
+    st.cur = len(init)
     if st.head != "" {
         os.write(st.head.replace("\n", "\r\n"))
     }

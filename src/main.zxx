@@ -22,6 +22,7 @@ import os
 #include "edit.zxx"
 #include "complete.zxx"
 #include "bind.zxx"
+#include "fishext.zxx"
 
 var INTERACTIVE = false
 
@@ -43,7 +44,13 @@ fn add_history(line) {
     if len(HISTORY) > 0 and HISTORY[-1] == line {
         return
     }
+    if not history_wanted(line) {
+        return
+    }
     HISTORY.push(line)
+    if is_private() {
+        return
+    }
     os.mkdir(os.home() + "/.local/share/spire")
     os.write_file(history_path(), line + "\n", true)
 }
@@ -111,14 +118,22 @@ fn greeting() {
 fn repl() {
     INTERACTIVE = true
     os.interactive()
-    load_history()
-    load_fish_config()
+    if not is_private() {
+        load_history()
+    }
+    if not NO_CONFIG {
+        load_fish_config()
+    }
+    for c in INIT_CMDS {
+        run_source(c)
+    }
     greeting()
     update_check_startup()
     while not FLAGS.exit {
         reap_jobs()
         run_pending_traps()
         emit_event("event:fish_prompt")
+        set_title(null)
         let pr = make_prompt()
         // dim ⏎ marks output that didn't end with a newline (as fish does)
         let W = os.term_size()[0]
@@ -150,6 +165,7 @@ fn repl() {
             continue
         }
         emit_event("event:fish_preexec")
+        set_title(line)
         let t0 = os.time_ms()
         try {
             run_node(r.node)
@@ -183,10 +199,68 @@ fn is_bash_script(path, text) {
     return false
 }
 
+var NO_CONFIG = false
+var INIT_CMDS = []
+
 fn Main() {
     vars_import_env()
     run_source(FISH_HELPERS)
-    let args = os.args()
+    var args = os.args()
+    // fish's startup options
+    var no_exec = false
+    while len(args) > 0 and args[0].starts_with("-") and args[0] != "-c" and args[0] != "-" {
+        let a = args[0]
+        if a == "--" {
+            args = args[1:]
+            break
+        } elif a == "-P" or a == "--private" {
+            PRIVATE = true
+        } elif a == "-l" or a == "--login" {
+            LOGIN = true
+        } elif a == "-N" or a == "--no-config" {
+            NO_CONFIG = true
+        } elif a == "-n" or a == "--no-execute" {
+            no_exec = true
+        } elif a == "-i" or a == "--interactive" {
+            INTERACTIVE = true
+        } elif (a == "-C" or a == "--init-command") and len(args) > 1 {
+            INIT_CMDS.push(args[1])
+            args = args[1:]
+        } elif a.starts_with("--init-command=") {
+            INIT_CMDS.push(a[15:])
+        } elif a == "--command" {
+            args = ["-c"] + args[1:]
+            break
+        } elif a.starts_with("--command=") {
+            args = ["-c", a[10:]] + args[1:]
+            break
+        } elif a == "-v" or a == "--version" {
+            outl("spire, version " + (installed_version() ?? "unknown"))
+            os.exit(0)
+        } elif a == "-h" or a == "--help" {
+            outl("Usage: spire [-P] [-l] [-N] [-n] [-C CMD] [-c CMD | FILE [ARGS...]]")
+            os.exit(0)
+        } else {
+            err("${a}: unknown option")
+            os.exit(2)
+        }
+        args = args[1:]
+    }
+    if PRIVATE {
+        var_set("fish_private_mode", ["1"], "global")
+    }
+    if not NO_CONFIG {
+        load_universal()
+    }
+    if no_exec {
+        let src = len(args) >= 2 and args[0] == "-c" ? args[1] : len(args) >= 1 ? (os.read_file(args[0]) ?? "") : os.read_all()
+        let r = parse_program(src)
+        if r.status == "error" {
+            err(r.err)
+            os.exit(2)
+        }
+        os.exit(r.status == "incomplete" ? 2 : 0)
+    }
     if len(args) >= 2 and args[0] == "-c" {
         var_set("argv", args[2:])
         let st = run_source(args[1])
@@ -203,7 +277,7 @@ fn Main() {
         let st = run_source(t, args[0])
         shell_exit(FLAGS.exit ? FLAGS.code : st)
     }
-    if os.isatty(0) and os.isatty(1) {
+    if INTERACTIVE or os.isatty(0) and os.isatty(1) {
         repl()
     }
     let st = run_source(os.read_all())

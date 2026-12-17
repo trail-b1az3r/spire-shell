@@ -13,6 +13,7 @@ var FUNCS = {}
 var ALIASES = {}
 var FLAGS = {brk: false, cont: false, ret: false, exit: false, code: 0}
 var CALL_DEPTH = 0
+var FN_STACK = []
 var OPTS = {errexit: false, xtrace: false, pipefail: false, nounset: false}
 var COND_DEPTH = 0     // >0 inside if/while conditions and && || left sides
 
@@ -229,7 +230,7 @@ fn run_node(n) {
         return set_status(st)
     }
     if k == "func" {
-        FUNCS[n.name] = n
+        define_function(n)
         return set_status(0)
     }
     if k == "cond" {
@@ -676,7 +677,7 @@ fn run_argv(argv, redirs, err_to_pipe = false) {
         if len(argv) == 1 and is_dir(name) {
             return builtin_cd(["cd", name]) // autocd
         }
-        return with_redirs_inproc(redirs, || not_found(name))
+        return with_redirs_inproc(redirs, || not_found_argv(argv))
     }
     return run_external([argv], redirs, err_to_pipe)
 }
@@ -707,6 +708,7 @@ fn recover_state() {
     INPUT = []
     SCOPES = []
     CALL_DEPTH = 0
+    FN_STACK = []
     COND_DEPTH = 0
     QUIET_ERRS = 0
     FLAGS.brk = false
@@ -969,7 +971,9 @@ fn run_background(s) {
         }
         let r = os.run([a], {background: true})
         JOBS.push({pgid: r.pgid, cmd: join(a, " "), state: "running"})
-        os.ewrite("[${len(JOBS)}] ${r.pgid}\n")
+        if INTERACTIVE {
+            os.ewrite("[${len(JOBS)}] ${r.pgid}\n")
+        }
         var_set("last_pid", [str(r.pgid)])
         return 0
     }
@@ -982,7 +986,7 @@ fn reap_jobs() {
         for j in JOBS {
             if j.pgid == d.pid and j.state == "running" and not d.stopped {
                 os.ewrite("[${i + 1}]  Done  ${j.cmd}\n")
-                j.state = "done"
+                job_done(j, d.status)
             }
             i += 1
         }
@@ -998,7 +1002,14 @@ fn call_function(f, argv) {
         return 1
     }
     CALL_DEPTH += 1
-    var scope = {argv: argv[1:]}
+    // --no-scope-shadowing: the caller's local scope, with its own argv
+    let shared = (f.noshadow ?? false) and len(SCOPES) > 0
+    var scope = shared ? SCOPES[-1] : {}
+    let saved_argv = shared ? (scope["argv"] ?? null) : null
+    for (k, v) in items(f.inherited ?? {}) {
+        scope[k] = v
+    }
+    scope["argv"] = argv[1:]
     var i = 1
     for a in f.args {
         scope[a] = i < len(argv) ? [argv[i]] : []
@@ -1006,9 +1017,18 @@ fn call_function(f, argv) {
     }
     SCOPES.push(scope)
     ATTR_SAVES.push([])
+    FN_STACK.push(f.name)
     let st = run_node(f.body)
+    FN_STACK.pop()
     restore_attrs()
     SCOPES.pop()
+    if shared {
+        if saved_argv == null {
+            remove(scope, "argv")
+        } else {
+            scope["argv"] = saved_argv
+        }
+    }
     CALL_DEPTH -= 1
     if FLAGS.ret {
         FLAGS.ret = false
@@ -1020,6 +1040,10 @@ fn call_function(f, argv) {
 }
 
 fn emit_event(tag) {
+    if BLOCKED and tag.starts_with("event:") {
+        BLOCKED_EVENTS.push(tag)
+        return
+    }
     for (name, f) in items(FUNCS) {
         if tag in f.events {
             let saved = STATUS
@@ -1030,6 +1054,9 @@ fn emit_event(tag) {
 }
 
 fn on_var_set(name) {
+    if name == "fish_user_paths" {
+        apply_user_paths()
+    }
     if len(FUNCS) > 0 {
         emit_event("var:" + name)
     }

@@ -1,0 +1,43 @@
+0027
+u=rwx,g=rx,o=
+0022
+ulimit ok
+ulimit -a lines ok
+/tmp/spire-ff-test/a
+/tmp/spire-ff-test/a/b
+/tmp/spire-ff-test/a
+/tmp/spire-ff-test
+/tmp/spire-ff-test/a/b
+3 next:
+T/a/b T/a T
+/tmp/spire-ff-test/a
+/tmp/spire-ff-test
+waited 0
+0
+hi from exec
+saved universal
+erased universal
+exported
+unexported
+/opt/spire-ff
+inherited hello
+child set: yes
+whoami_fn
+function saved_fn -d "a saved function"
+    echo saved!
+end
+funcsave: wrote ~/.config/fish/functions/saved_fn.fish
+function saved_fn -d "a saved function"
+    echo saved!
+end
+no such thing: spire_ff_nonexistent_cmd a b
+SIGINT
+1
+h/help
+n/name=
+only
+hostname ok
+pid ok
+shlvl ok
+blocked
+got ping
