@@ -31,3 +31,5 @@ st=127
 command-q
 from-pipe
 2
+LS -lAh /tmp
+LS -lh a b

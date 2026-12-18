@@ -32,3 +32,8 @@ command -q ls && echo command-q
 echo "function piped; echo from-pipe; end" | source
 piped
 set -l words (echo a; echo b); echo (count $words)
+# ll and la go through an ls alias, as in fish
+alias ls "echo LS"
+la /tmp
+ll a b
+functions -e ls 2>/dev/null; true

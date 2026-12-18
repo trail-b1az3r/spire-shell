@@ -742,6 +742,22 @@ fn builtin_set_color(argv) {
 
 // fish's ls: colors and type indicators on a terminal, plain when piped
 fn builtin_ls(argv) {
+    let n0 = argv[0]
+    if (n0 == "ll" or n0 == "la") and ("ls" in ALIASES or "ls" in FUNCS) {
+        // as in fish, ll and la call ls, so an ls alias or function
+        // (ls = eza --icons=auto) gives them its colors and icons
+        var words = []
+        if "ls" in FUNCS {
+            words = ["ls"]
+        } else {
+            for w in alias_words(["ls"]) {
+                for x in expand_word(w) {
+                    words.push(x)
+                }
+            }
+        }
+        return run_argv(words + [n0 == "ll" ? "-lh" : "-lAh"] + argv[1:], [])
+    }
     if LS_OPTS == null {
         LS_OPTS = {color: [], ind: []}
         for opt in ["--color=auto", "-G", "--color"] {
