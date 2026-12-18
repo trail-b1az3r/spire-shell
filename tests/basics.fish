@@ -38,7 +38,7 @@ la /tmp
 ll a b
 functions -e ls 2>/dev/null; true
 # a file that is not executable: status 126, and the shell carries on
-set -l nx (mktemp)
+set -l nx /tmp/spire-noexec-test
 echo 'echo hi' > $nx
 chmod -x $nx
 $nx 2>/dev/null
