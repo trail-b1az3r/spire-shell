@@ -52,9 +52,15 @@ if [ "$lib" = /usr/lib/spire-shell ]; then
   exit 0
 fi
 
+# build as yourself; sudo is used only to install where you can't write
 parent="$(dirname "$lib")"
 mkdir -p "$parent" 2>/dev/null || true
-[ -w "$parent" ] || die "can't write to $parent (run with sudo for a system install)"
+SUDO=""
+if [ ! -w "$parent" ] || { [ -e "$lib" ] && [ ! -w "$lib" ]; }; then
+  [ "$(id -u)" -eq 0 ] || SUDO=sudo
+  command -v sudo >/dev/null 2>&1 || [ -z "$SUDO" ] || die "can't write to $parent, and sudo isn't installed"
+  echo "Installing into $parent needs sudo; building first, as you."
+fi
 
 echo "Fetching Spire $v..."
 if [ "$v" = latest ]; then
@@ -91,8 +97,8 @@ else
 fi
 [ -f "$tmp/spire/build/spire.wsb" ] || [ -x "$tmp/spire/build/spire.zzz" ] || die "Spire $got didn't build"
 
-new="$lib.new.$$"
-rm -rf "$new"
+# put the whole install together in $tmp, then move it into place
+new="$tmp/install"
 mkdir -p "$new/bin"
 (cd "$tmp/spire" && tar --exclude=./.git -cf - .) | (cd "$new" && tar -xf -)
 cp "$W" "$new/bin/whetstone"
@@ -107,15 +113,19 @@ exec "$lib/bin/whetstone" run "$lib/build/spire.wsb" -- "\$@"
 LAUNCH
   chmod 755 "$new/build/spire.zzz"
 fi
-if [ -e "$lib" ]; then mv "$lib" "$lib.old.$$"; fi
-mv "$new" "$lib"
-rm -rf "$lib.old.$$"
-
-mkdir -p "$bin"
-cat > "$bin/spire" <<LAUNCH
+cat > "$tmp/launcher" <<LAUNCH
 #!/bin/sh
 SPIRE_VERSION_FILE="\${SPIRE_VERSION_FILE:-$lib/VERSION}"; export SPIRE_VERSION_FILE
 exec "$lib/build/spire.zzz" "\$@"
 LAUNCH
-chmod 755 "$bin/spire"
+chmod 755 "$tmp/launcher" "$tmp/install"
+# a running Spire keeps its old file; the swap only renames
+$SUDO rm -rf "$lib.new.$$"
+$SUDO cp -R "$new" "$lib.new.$$"
+if [ -e "$lib" ]; then $SUDO mv "$lib" "$lib.old.$$"; fi
+$SUDO mv "$lib.new.$$" "$lib"
+$SUDO rm -rf "$lib.old.$$"
+$SUDO mkdir -p "$bin"
+$SUDO cp "$tmp/launcher" "$bin/spire.new.$$"
+$SUDO mv "$bin/spire.new.$$" "$bin/spire"
 echo "Installed Spire $got in $lib. Restart Spire (exec spire) to use it."

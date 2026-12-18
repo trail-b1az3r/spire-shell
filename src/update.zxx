@@ -37,9 +37,19 @@ fn installed_version() {
 
 // where Spire is installed: next to build/spire.zzz when that's what runs
 fn spire_home_dir() {
-    let exe = os.exe()
+    var exe = os.exe()
+    // after an update replaces build/spire.zzz, a Spire that was already
+    // running sees its old file as "... (deleted)"
+    if exe != null and exe.ends_with(" (deleted)") {
+        exe = exe[:len(exe) - len(" (deleted)")]
+    }
     if exe != null and exe.ends_with("/build/spire.zzz") {
         return exe[:len(exe) - len("/build/spire.zzz")]
+    }
+    // the launchers set SPIRE_VERSION_FILE to <home>/VERSION
+    let vf = os.getenv("SPIRE_VERSION_FILE")
+    if vf != null and vf.ends_with("/spire-shell/VERSION") {
+        return vf[:len(vf) - len("/VERSION")]
     }
     return "/usr/local/lib/spire-shell"
 }
@@ -182,12 +192,9 @@ fn install_spire_version(version) {
         return 1
     }
     let dirs = install_dirs()
-    var argv = ["sh", script, version, dirs[0], dirs[1]]
-    let parent = dirs[0][:len(dirs[0]) - len("/spire-shell")]
-    if dirs[0] != "/usr/lib/spire-shell" and not os.is_root() and os.run([["test", "-w", parent]], {}).status != 0 {
-        argv = ["sudo"] + argv
-    }
-    return run_external([argv], [])
+    // the script builds as you and asks for sudo only to install into a
+    // directory you can't write (cargo usually has no toolchain for root)
+    return run_external([["sh", script, version, dirs[0], dirs[1]]], [])
 }
 
 // keeps a small, blobless clone of Spire in the cache up to date
