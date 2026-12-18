@@ -33,3 +33,5 @@ from-pipe
 2
 LS -lAh /tmp
 LS -lh a b
+spire: /tmp/tmp.YW8DkT6wjy: permission denied (not executable? chmod +x /tmp/tmp.YW8DkT6wjy to run it)
+noexec=126
