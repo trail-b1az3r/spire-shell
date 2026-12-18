@@ -40,11 +40,12 @@ jobs:
           ref: main
           path: z-nd
       - name: Build Whetstone
-        run: cargo build --release -p whetstone
+        run: cargo build --release -p whetstone -p wpp
         working-directory: z-nd
       - name: Check, compile, and test Spire
         env:
           WHETSTONE: ${{ github.workspace }}/z-nd/target/release/whetstone
+          WPP: ${{ github.workspace }}/z-nd/target/release/wpp
         run: |
           "$WHETSTONE" check .
           sh ./compile-spire.sh

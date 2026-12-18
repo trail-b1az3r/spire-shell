@@ -1,21 +1,25 @@
 #!/usr/bin/env sh
-# Build the Spire Z# program into a Whetstone bundle (.wsb).
-# Usage: ./compile-spire.sh [--run] [--build-whetstone] [project-dir]
+# Build Spire: a Whetstone bundle (build/spire.wsb), then, with wpp, the
+# native executable build/spire.zzz that ./spire runs.
+# Usage: ./compile-spire.sh [--run] [--build-whetstone] [--no-wpp] [project-dir]
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 PROJECT_DIR="$SCRIPT_DIR"
 RUN_AFTER=0
 BUILD_WHETSTONE=0
+USE_WPP=1
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --run) RUN_AFTER=1; shift ;;
     --build-whetstone|--release-whetstone) BUILD_WHETSTONE=1; shift ;;
+    --no-wpp) USE_WPP=0; shift ;;
     -h|--help)
       echo "Usage: $0 [--run] [--build-whetstone] [project-dir]"
       echo "  --run               run the built bundle after compiling"
-      echo "  --build-whetstone    build Whetstone from a neighboring z-nd checkout"
+      echo "  --build-whetstone    build Whetstone and wpp from a neighboring z-nd checkout"
+      echo "  --no-wpp            only build the bundle, not build/spire.zzz"
       exit 0 ;;
     *) PROJECT_DIR="$(CDPATH= cd -- "$1" && pwd)"; shift ;;
   esac
@@ -37,8 +41,9 @@ if [ -z "$WHT" ] && [ "$BUILD_WHETSTONE" -eq 1 ]; then
   if [ -d "$ZND_DIR/.git" ]; then
     git -C "$ZND_DIR" pull --ff-only --quiet || echo "compile-spire: could not update $ZND_DIR; building it as it is" >&2
   fi
-  (cd "$ZND_DIR" && cargo build --release -p whetstone)
+  (cd "$ZND_DIR" && cargo build --release -p whetstone -p wpp)
   WHT="$ZND_DIR/target/release/whetstone"
+  [ -n "${WPP:-}" ] || WPP="$ZND_DIR/target/release/wpp"
 fi
 
 if [ -z "$WHT" ] || [ ! -x "$WHT" ]; then
@@ -72,6 +77,25 @@ if [ ! -f "$BUNDLE" ]; then
 fi
 
 echo "Built Spire bundle: $BUNDLE"
+
+# wpp: the native executable. Spire uses maps, lambdas and the os plugin,
+# which wpp's machine-code compiler doesn't cover yet, so spire.cps asks it
+# to embed the program with the engine (output.mode = "embed").
+ZZZ="$PROJECT_DIR/build/spire.zzz"
+if [ "$USE_WPP" -eq 1 ]; then
+  WPP="${WPP:-}"
+  [ -n "$WPP" ] || WPP="$(command -v wpp 2>/dev/null || true)"
+  [ -n "$WPP" ] || WPP="$(dirname "$WHT")/wpp"
+  if [ -x "$WPP" ]; then
+    "$WPP" "$PROJECT_DIR" "$PROJECT_DIR/spire.cps" -o "$ZZZ"
+    echo "Built Spire executable: $ZZZ"
+  else
+    rm -f "$ZZZ"
+    echo "compile-spire: wpp not found, so no build/spire.zzz (./spire runs the source with Whetstone)." >&2
+    echo "Build it from z-nd (cargo build --release -p wpp) or set WPP=/path/to/wpp." >&2
+  fi
+fi
 if [ "$RUN_AFTER" -eq 1 ]; then
+  [ -x "$ZZZ" ] && exec "$ZZZ"
   exec "$WHT" run "$BUNDLE"
 fi

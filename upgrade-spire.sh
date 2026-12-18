@@ -41,16 +41,20 @@ echo "Fetching Spire source..."
 git clone --depth 1 --branch "$BRANCH" "$SPIRE_REPO" "$TMP/spire"
 echo "Fetching Whetstone..."
 git clone --depth 1 --branch "$WHT_BRANCH" "$WHT_REPO" "$TMP/z-nd"
-(cd "$TMP/z-nd" && cargo build --release -p whetstone)
+(cd "$TMP/z-nd" && cargo build --release -p whetstone -p wpp)
 export WHETSTONE="$TMP/z-nd/target/release/whetstone"
+export WPP="$TMP/z-nd/target/release/wpp"
 echo "Building Spire bundle..."
 sh "$TMP/spire/compile-spire.sh"
 version="$(cat "$TMP/spire/VERSION" 2>/dev/null || echo unknown)"
 install -d /usr/local/lib/spire-shell /usr/local/bin
 install -m 755 "$WHETSTONE" /usr/local/bin/whetstone
+install -m 755 "$WPP" /usr/local/bin/wpp
 cp -R "$TMP/spire"/. /usr/local/lib/spire-shell/
 cat > /usr/local/bin/spire <<'LAUNCH'
 #!/usr/bin/env sh
+SPIRE_VERSION_FILE="${SPIRE_VERSION_FILE:-/usr/local/lib/spire-shell/VERSION}"; export SPIRE_VERSION_FILE
+[ -x /usr/local/lib/spire-shell/build/spire.zzz ] && exec /usr/local/lib/spire-shell/build/spire.zzz "$@"
 exec whetstone run /usr/local/lib/spire-shell/build/spire.wsb -- "$@"
 LAUNCH
 chmod 755 /usr/local/bin/spire

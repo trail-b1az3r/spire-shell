@@ -39,9 +39,12 @@ if [ "$install_mode" -eq 1 ]; then
  if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo for --install." >&2; exit 1; fi
  install -d /usr/local/lib/spire-shell /usr/local/bin
  install -m 755 "$WHT" /usr/local/bin/whetstone
+ [ -x "$(dirname "$WHT")/wpp" ] && install -m 755 "$(dirname "$WHT")/wpp" /usr/local/bin/wpp
  cp -R "$ROOT"/. /usr/local/lib/spire-shell/
  cat > /usr/local/bin/spire <<'LAUNCH'
 #!/usr/bin/env sh
+SPIRE_VERSION_FILE="${SPIRE_VERSION_FILE:-/usr/local/lib/spire-shell/VERSION}"; export SPIRE_VERSION_FILE
+[ -x /usr/local/lib/spire-shell/build/spire.zzz ] && exec /usr/local/lib/spire-shell/build/spire.zzz "$@"
 exec whetstone run /usr/local/lib/spire-shell/build/spire.wsb -- "$@"
 LAUNCH
  chmod 755 /usr/local/bin/spire

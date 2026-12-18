@@ -1,5 +1,7 @@
 warning this is ai generated
 
+<p align="center"><img src="assets/spire-logo-256.png" alt="Spire logo" width="160"></p>
+
 # spire
 
 **S**yntax-**P**olyglot **I**nteractive **R**untime **E**nvironment, written in
@@ -32,8 +34,13 @@ Then, from this checkout:
 tests/run.sh                     # the test scripts
 ```
 
-`./spire` finds Whetstone as `$WHETSTONE`, on `$PATH`, or in a `z-nd`
-checkout next to this one (`../z-nd/target/release/whetstone`).
+Since 0.2.0, `./spire` runs `build/spire.zzz`, a native executable that
+z-nd's second compiler, wpp, builds (see below). It needs no Whetstone and
+starts without recompiling. Without a `.zzz`, or when `src/` is newer than it,
+`./spire` runs the source with Whetstone, which it finds as `$WHETSTONE`, on
+`$PATH`, or in a `z-nd` checkout next to this one
+(`../z-nd/target/release/whetstone`). `SPIRE_NO_ZZZ=1 ./spire` always runs
+the source.
 
 ## Compile / build Spire itself
 
@@ -56,8 +63,17 @@ sh ./compile-spire.sh --build-whetstone
 ```
 
 You can set `WHETSTONE=/path/to/whetstone` to select a specific compiler/runtime executable.
-The script checks the project, builds it, verifies the expected bundle was created,
-and optionally runs it. This produces a `.wsb` bundle (not a standalone native binary).
+The script checks the project, builds the bundle (`build/spire.wsb`), then runs
+wpp with `spire.cps` to write `build/spire.zzz`, the executable `./spire` runs.
+It finds wpp as `$WPP`, on `$PATH`, or beside Whetstone; `--build-whetstone`
+builds both. `--no-wpp` skips the `.zzz`.
+
+Spire uses maps, lambdas and the `os` plugin, which wpp's machine-code compiler
+doesn't cover yet, so `spire.cps` sets `output.mode = "embed"`: the `.zzz` is a
+native executable that carries Spire's compiled program and the Zsharpend
+engine, and runs the program on the engine's bytecode VM. When wpp can compile
+all of Spire to machine code, changing that line to `"auto"` or `"native"` is
+the only step.
 
 ## What it does
 

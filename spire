@@ -1,5 +1,7 @@
 #!/bin/sh
-# spire — the Zsharpend edition. Runs src/ through Whetstone.
+# spire — the Zsharpend edition. Runs build/spire.zzz, the native executable
+# that wpp builds (./compile-spire.sh), or src/ through Whetstone when there's
+# no .zzz or the source is newer than it.
 # Resolve symlinks first so the runtime project path is based on the real launcher.
 script_path="$0"
 while [ -L "$script_path" ]; do
@@ -10,6 +12,11 @@ while [ -L "$script_path" ]; do
     esac
 done
 here="$(cd "$(dirname "$script_path")" && pwd)"
+[ -n "${SPIRE_VERSION_FILE:-}" ] || { SPIRE_VERSION_FILE="$here/VERSION"; export SPIRE_VERSION_FILE; }
+zzz="$here/build/spire.zzz"
+if [ -x "$zzz" ] && [ -z "${SPIRE_NO_ZZZ:-}" ] && [ -z "$(find "$here/src" "$here/spire.wtf" -newer "$zzz" 2>/dev/null | head -n 1)" ]; then
+    exec "$zzz" "$@"
+fi
 ws="${WHETSTONE:-}"
 [ -n "$ws" ] || ws="$(command -v whetstone 2>/dev/null)"
 if [ -z "$ws" ]; then

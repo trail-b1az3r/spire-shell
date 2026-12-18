@@ -22,6 +22,10 @@ zsh syntax, loads your fish config, and adds a few tools of its own.
 | `spire -C CMD` / `--init-command=CMD` | run CMD before the first prompt |
 | `spire --import-fish` | copy `~/.config/fish/config.fish` into Spire's config |
 
+`spire` is `build/spire.zzz`, a native executable that wpp builds from the
+source (`./compile-spire.sh`). It carries Spire's compiled program and the
+Zsharpend engine, so it needs no Whetstone and starts without recompiling.
+
 `spire -c` with nothing after it edits the config. With a command after it,
 it runs the command, as in fish and bash.
 
