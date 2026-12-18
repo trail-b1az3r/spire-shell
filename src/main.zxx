@@ -154,13 +154,20 @@ fn repl() {
         }
         // keep reading while a block or quote is open
         var r = parse_program(line)
+        var cancelled = false
         while r.status == "incomplete" {
-            let more = read_line_interactive("\e[90m  …\e[0m ", "", false)
-            if more == null {
+            let more = read_line_interactive("\e[90m  …\e[0m ", "", false, "", true)
+            if more == null or more == CANCELLED_INPUT {
+                // Ctrl-D or Ctrl-C: drop the unfinished input
+                cancelled = true
                 break
             }
             line = line + "\n" + more
             r = parse_program(line)
+        }
+        if cancelled {
+            STATUS = 130
+            continue
         }
         add_history(line)
         if r.status == "error" {

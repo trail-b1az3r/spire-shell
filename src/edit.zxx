@@ -525,7 +525,11 @@ fn reverse_search(st) {
 }
 
 // reads one line; null at end of input (Ctrl-D on an empty line)
-fn read_line_interactive(left, right, animate, init = "") {
+// cont: a continuation line, where Ctrl-C cancels the whole pending input
+// (returns CANCELLED_INPUT)
+let CANCELLED_INPUT = "\x03"
+
+fn read_line_interactive(left, right, animate, init = "", cont = false) {
     raw_mode(true)
     var st = new_state(left, right)
     st.buf = init
@@ -575,6 +579,14 @@ fn read_line_interactive(left, right, animate, init = "") {
                     KEYQ.push(nk)
                     break
                 }
+            }
+            if cont {
+                st.cur = len(st.buf)
+                redraw(st, true)
+                os.write("\e[90m^C\e[0m\r\n")
+                raw_mode(false)
+                EDIT = null
+                return CANCELLED_INPUT
             }
             if st.buf == "" and st.menu == null {
                 st.hist = 0
