@@ -141,7 +141,21 @@ fn update_check_startup() {
     }
 }
 
+// true when Spire came from a package (the AUR's spire-shell-git)
+fn packaged_install() {
+    return spire_home_dir() == "/usr/lib/spire-shell"
+}
+
 fn run_update() {
+    if packaged_install() {
+        let helper = os.which("yay") != null ? "yay" : (os.which("paru") != null ? "paru" : null)
+        if helper == null {
+            err("spire-update: this Spire came from the AUR package spire-shell-git; rebuild it with your AUR helper")
+            return 1
+        }
+        outl("This Spire came from the AUR package spire-shell-git, so ${helper} updates it.")
+        return run_external([[helper, "-S", "--needed", "spire-shell-git"]], [])
+    }
     if os.which("spire-upgrade") == null {
         err("spire-update: spire-upgrade isn't installed; run sudo ./build-spire.sh --install from a spire-shell checkout")
         return 127
