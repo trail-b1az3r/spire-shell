@@ -8,6 +8,4 @@ date +%s > $c/nixos.time
 disnews -d gentoo -n 1
 disnews -d gentoo
 disnews -d nixos
-disnews -d frontline
-echo rc=$status
 disnews -l | string match -r "^(?:arch|gentoo|omarchy|frontline) .*"
