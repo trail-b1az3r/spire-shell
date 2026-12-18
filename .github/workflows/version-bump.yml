@@ -95,7 +95,9 @@ jobs:
             v="$(git show "$h:VERSION" | tr -d '[:space:]')"
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
             [[ "$(printf '%s\n%s\n' "$v" 0.1.10 | sort -V | head -n 1)" == 0.1.10 ]] || continue
-            git rev-parse -q --verify "refs/tags/v$v" >/dev/null && continue
-            git tag "v$v" "$h"
+            git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null && continue
+            git tag -f "v$v" "$h"
+            # GitHub refuses tags on a few old commits (they changed a workflow);
+            # spire update -D finds those versions in VERSION history instead
+            git push -q origin "refs/tags/v$v" || echo "couldn't tag v$v"
           done
-          git push -q origin --tags

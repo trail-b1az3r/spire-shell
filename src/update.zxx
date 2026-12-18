@@ -190,36 +190,28 @@ fn install_spire_version(version) {
     return run_external([argv], [])
 }
 
+// lists every VERSION the repository has had (a small, blobless clone in the cache)
+let VERSION_HISTORY = "d=\"$1/spire-repo\"; r=\"$2\"; " +
+    "if [ -d \"$d\" ]; then git -C \"$d\" fetch -q origin '+refs/heads/main:refs/heads/main' || exit 1; " +
+    "else git clone -q --bare --filter=blob:none \"$r\" \"$d\" || exit 1; fi; " +
+    "git -C \"$d\" log -p --reverse --format= main -- VERSION | sed -n 's/^+\\([0-9][0-9.]*\\)$/\\1/p'"
+
 // versions that `spire-update -D` can install, oldest first
 fn downgrade_versions() {
     if os.which("git") == null {
         return null
     }
-    let r = os.run([["git", "ls-remote", "--tags", SPIRE_REPO]], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 20000})
+    os.mkdir(update_cache_dir())
+    let r = os.run([["sh", "-c", VERSION_HISTORY, "spire-update", update_cache_dir(), SPIRE_REPO]], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 60000})
     if r.status != 0 or r.output == null {
         return null
     }
     var out = []
     for line in r.output.split("\n") {
-        if not line.contains("refs/tags/v") or line.ends_with("^{}") {
-            continue
-        }
-        let v = line.split("refs/tags/v")[1].trim()
-        if is_version(v) and not version_newer(DOWNGRADE_MIN, v) {
+        let v = line.trim()
+        if is_version(v) and not version_newer(DOWNGRADE_MIN, v) and not (v in out) {
             out.push(v)
         }
-    }
-    // sort by version (insertion sort; the list is short)
-    var i = 1
-    while i < len(out) {
-        var j = i
-        while j > 0 and version_newer(out[j - 1], out[j]) {
-            let t = out[j - 1]
-            out[j - 1] = out[j]
-            out[j] = t
-            j -= 1
-        }
-        i += 1
     }
     return out
 }
