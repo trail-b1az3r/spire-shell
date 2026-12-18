@@ -10,4 +10,4 @@ disnews -d gentoo
 disnews -d nixos
 disnews -d frontline
 echo rc=$status
-disnews -l | string match -r '^(?:arch|gentoo|omarchy) .*'
+disnews -l | string match -r "^(?:arch|gentoo|omarchy|frontline) .*"

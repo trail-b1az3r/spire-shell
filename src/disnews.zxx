@@ -1,7 +1,7 @@
 // disnews.zxx - news for the distro Spire runs on.
 //
-//   disnews              the newest news for this distro (and its parent:
-//                        EndeavourOS, Omarchy and BlackArch also get Arch's)
+//   disnews              the newest news for this distro and the ones it's
+//                        built on (Frontline: EndeavourOS and Arch too)
 //   disnews -n 20        more items           disnews -d gentoo   another distro
 //   disnews -o 3         open item 3          disnews -l          supported distros
 //   disnews -r           fetch again now      disnews --only      skip the parent
@@ -15,6 +15,7 @@ const DISNEWS_TTL_S = 3600
 const DISNEWS_DISTROS = {
     arch: ["Arch Linux", "https://archlinux.org/feeds/news/", null],
     endeavouros: ["EndeavourOS", "https://endeavouros.com/feed/", "arch"],
+    frontline: ["Frontline Linux", "https://github.com/trail-b1az3r/distro/releases.atom", "endeavouros"],
     omarchy: ["Omarchy", "https://github.com/basecamp/omarchy/releases.atom", "arch"],
     blackarch: ["BlackArch", "https://github.com/BlackArch/blackarch/releases.atom", "arch"],
     cachyos: ["CachyOS", "https://cachyos.org/rss.xml", "arch"],
@@ -32,6 +33,7 @@ const DISNEWS_DISTROS = {
 
 // os-release IDs that name a supported distro differently
 const DISNEWS_ALIASES = {
+    "nexora": "frontline", "frontline-linux": "frontline",
     "archarm": "arch", "endeavour": "endeavouros", "cachyos-linux": "cachyos",
     "manjaro-arm": "manjaro", "garuda-linux": "garuda", "mint": "linuxmint",
     "kali-rolling": "kali", "gentoo-linux": "gentoo", "nixos-unstable": "nixos",
@@ -285,7 +287,13 @@ fn builtin_disnews(argv) {
             for k in keys(DISNEWS_DISTROS).sort() {
                 let d = DISNEWS_DISTROS[k]
                 let mark = k == here ? zplug_c("1;32", " (this system)") : ""
-                outl(zplug_c("1", k) + "  " + d[0] + (d[2] != null ? zplug_c("2", " + " + DISNEWS_DISTROS[d[2]][0]) : "") + mark)
+                var chain = ""
+                var p = d[2]
+                while p != null {
+                    chain = chain + " + " + DISNEWS_DISTROS[p][0]
+                    p = DISNEWS_DISTROS[p][2]
+                }
+                outl(zplug_c("1", k) + "  " + d[0] + zplug_c("2", chain) + mark)
             }
             return 0
         } elif (a == "-n" or a == "--count") and next != null {
@@ -319,10 +327,12 @@ fn builtin_disnews(argv) {
         err("disnews: ${r["PRETTY_NAME"] ?? r["ID"] ?? "this system"} isn't supported yet; disnews -d DISTRO shows another distro's news (disnews -l)")
         return 1
     }
+    // the distro, then the ones it's built on (Frontline, EndeavourOS, Arch)
     var keys_shown = [key]
-    let parent = DISNEWS_DISTROS[key][2]
-    if parent != null and not only and open_n < 0 {
+    var parent = DISNEWS_DISTROS[key][2]
+    while parent != null and not only and open_n < 0 and len(keys_shown) < 4 {
         keys_shown.push(parent)
+        parent = DISNEWS_DISTROS[parent][2]
     }
     var all = []
     var status = 0

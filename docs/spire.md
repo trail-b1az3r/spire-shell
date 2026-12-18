@@ -127,10 +127,11 @@ whether the directory exists.
 reads `/etc/os-release` to find the distro, and it notices Omarchy (its
 `~/.local/share/omarchy` folder) and BlackArch (the `[blackarch]` repo in
 `/etc/pacman.conf`), which keep Arch's ID. Distros built on another one also
-get their parent's news: EndeavourOS, Omarchy, BlackArch, CachyOS and Garuda
-show Arch's, Linux Mint shows Ubuntu's and Kali shows Debian's.
+get their parents' news: Frontline Linux shows EndeavourOS's and Arch's,
+EndeavourOS, Omarchy, BlackArch, CachyOS and Garuda show Arch's, Linux Mint
+shows Ubuntu's and Kali shows Debian's.
 
-Supported: Arch, EndeavourOS, Omarchy, BlackArch, CachyOS, Garuda, Manjaro,
+Supported: Frontline Linux, Arch, EndeavourOS, Omarchy, BlackArch, CachyOS, Garuda, Manjaro,
 Debian, Ubuntu, Linux Mint, Kali, NixOS, Gentoo, Fedora and openSUSE.
 
 ```
@@ -138,7 +139,7 @@ disnews              # the newest 10 items
 disnews -n 25        # more
 disnews -d gentoo    # another distro's news
 disnews -o 2         # open item 2 in your browser (xdg-open)
-disnews --only       # leave out the parent distro
+disnews --only       # leave out the parent distros
 disnews -r           # fetch again now
 disnews -l           # the supported distros
 ```
