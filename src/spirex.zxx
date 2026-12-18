@@ -14,7 +14,7 @@ fn spire_lib_dir() {
     if f != null and f != "" and f.index_of("/") >= 0 {
         return f[:last_index(f, "/")]
     }
-    return "/usr/local/lib/spire-shell"
+    return spire_home_dir()
 }
 
 fn tty_out() {
@@ -1111,6 +1111,7 @@ fn spire_help() {
     outl("  spire-colors [PRESET]  same as spire -CC")
     outl("  spire-zsh-plugin [NAME]  list or load zsh plugins (set spire_zsh_plugins)")
     outl("  spire-zsh-plug TEXT      search zsh plugins yay-style and install by number (-Ss -S -R -Q -Syu)")
+    outl("  disnews                your distro's news; -n N, -d DISTRO, -o N (open), -r, -l")
     outl("  spire-update           update Spire")
     outl("")
     outl(accent("fish and bash/zsh", 3))

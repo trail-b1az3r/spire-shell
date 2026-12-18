@@ -25,6 +25,7 @@ import os
 #include "fishext.zxx"
 #include "spirex.zxx"
 #include "zsh.zxx"
+#include "disnews.zxx"
 
 var INTERACTIVE = false
 
@@ -270,8 +271,15 @@ fn Main() {
         }
         args = args[1:]
     }
+    // login(1) and display managers start a login shell as "-spire"
+    if os.argv0().split("/")[-1].starts_with("-") {
+        LOGIN = true
+    }
     if PRIVATE {
         var_set("fish_private_mode", ["1"], "global")
+    }
+    if LOGIN and not NO_CONFIG {
+        login_profile()
     }
     if not NO_CONFIG {
         load_universal()

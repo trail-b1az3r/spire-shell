@@ -32,7 +32,16 @@ fn read_trimmed(path) {
 // the version that `spire-upgrade` last installed
 fn installed_version() {
     let f = os.getenv("SPIRE_VERSION_FILE")
-    return read_trimmed(f != null and f != "" ? f : "/usr/local/lib/spire-shell/VERSION")
+    return read_trimmed(f != null and f != "" ? f : spire_home_dir() + "/VERSION")
+}
+
+// where Spire is installed: next to build/spire.zzz when that's what runs
+fn spire_home_dir() {
+    let exe = os.exe()
+    if exe != null and exe.ends_with("/build/spire.zzz") {
+        return exe[:len(exe) - len("/build/spire.zzz")]
+    }
+    return "/usr/local/lib/spire-shell"
 }
 
 fn version_parts(v) {

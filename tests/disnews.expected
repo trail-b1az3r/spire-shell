@@ -1,0 +1,19 @@
+:: Gentoo news
+ 1 2026-12-09  Tea & toast
+     https://example.org/a
+:: Gentoo news
+ 1 2026-12-09  Tea & toast
+     https://example.org/a
+ 2 2026-12-01  Second
+     https://example.org/b
+:: NixOS news
+ 1 2026-12-10  v1
+     https://example.org/v1
+spire: disnews: frontline isn't supported (disnews -l lists them)
+rc=2
+arch  Arch Linux
+arch
+gentoo  Gentoo
+gentoo
+omarchy  Omarchy + Arch Linux
+omarchy

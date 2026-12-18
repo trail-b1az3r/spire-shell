@@ -1,0 +1,377 @@
+// disnews.zxx - news for the distro Spire runs on.
+//
+//   disnews              the newest news for this distro (and its parent:
+//                        EndeavourOS, Omarchy and BlackArch also get Arch's)
+//   disnews -n 20        more items           disnews -d gentoo   another distro
+//   disnews -o 3         open item 3          disnews -l          supported distros
+//   disnews -r           fetch again now      disnews --only      skip the parent
+//
+// Feeds are fetched with curl or wget and kept for an hour in
+// ~/.cache/spire/disnews.
+
+const DISNEWS_TTL_S = 3600
+
+// key: [name, feed URL, parent key or null]
+const DISNEWS_DISTROS = {
+    arch: ["Arch Linux", "https://archlinux.org/feeds/news/", null],
+    endeavouros: ["EndeavourOS", "https://endeavouros.com/feed/", "arch"],
+    omarchy: ["Omarchy", "https://github.com/basecamp/omarchy/releases.atom", "arch"],
+    blackarch: ["BlackArch", "https://github.com/BlackArch/blackarch/releases.atom", "arch"],
+    cachyos: ["CachyOS", "https://cachyos.org/rss.xml", "arch"],
+    garuda: ["Garuda Linux", "https://forum.garudalinux.org/c/announcements/5.rss", "arch"],
+    manjaro: ["Manjaro", "https://forum.manjaro.org/c/announcements/11.rss", null],
+    debian: ["Debian", "https://www.debian.org/News/news", null],
+    ubuntu: ["Ubuntu", "https://ubuntu.com/blog/feed", null],
+    linuxmint: ["Linux Mint", "https://blog.linuxmint.com/?feed=rss2", "ubuntu"],
+    kali: ["Kali Linux", "https://www.kali.org/rss.xml", "debian"],
+    nixos: ["NixOS", "https://nixos.org/blog/announcements-rss.xml", null],
+    gentoo: ["Gentoo", "https://www.gentoo.org/feeds/news.xml", null],
+    fedora: ["Fedora", "https://fedoramagazine.org/feed/", null],
+    opensuse: ["openSUSE", "https://news.opensuse.org/feed.xml", null]
+}
+
+// os-release IDs that name a supported distro differently
+const DISNEWS_ALIASES = {
+    "archarm": "arch", "endeavour": "endeavouros", "cachyos-linux": "cachyos",
+    "manjaro-arm": "manjaro", "garuda-linux": "garuda", "mint": "linuxmint",
+    "kali-rolling": "kali", "gentoo-linux": "gentoo", "nixos-unstable": "nixos",
+    "opensuse-tumbleweed": "opensuse", "opensuse-leap": "opensuse", "suse": "opensuse",
+    "fedora-asahi-remix": "fedora", "debian-gnu": "debian"
+}
+
+fn disnews_key(id) {
+    if id == null {
+        return null
+    }
+    let k = id.lower().trim()
+    if k in DISNEWS_DISTROS {
+        return k
+    }
+    return k in DISNEWS_ALIASES ? DISNEWS_ALIASES[k] : null
+}
+
+fn os_release() {
+    var out = {}
+    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+        let t = os.read_file(path)
+        if t == null {
+            continue
+        }
+        for line in t.split("\n") {
+            let eq = line.index_of("=")
+            if eq <= 0 or line.trim().starts_with("#") {
+                continue
+            }
+            var v = line[eq + 1:].trim()
+            if len(v) >= 2 and (v[0] == "\"" or v[0] == "'") and v[-1] == v[0] {
+                v = v[1:len(v) - 1]
+            }
+            out[line[:eq].trim()] = v
+        }
+        return out
+    }
+    return out
+}
+
+// the supported distro this system is, or null
+fn disnews_detect() {
+    let home = os.home()
+    // distros that ride on Arch and keep its os-release ID
+    let pac = os.read_file("/etc/pacman.conf") ?? ""
+    if os.stat(home + "/.local/share/omarchy") != null or os.which("omarchy-version") != null {
+        return "omarchy"
+    }
+    if pac.index_of("[blackarch]") >= 0 {
+        return "blackarch"
+    }
+    let r = os_release()
+    let k = disnews_key(r["ID"])
+    if k != null {
+        return k
+    }
+    for like in (r["ID_LIKE"] ?? "").split(" ") {
+        let p = disnews_key(like)
+        if p != null {
+            return p
+        }
+    }
+    return null
+}
+
+// ---- feeds ----
+
+fn disnews_cache_dir() {
+    let x = os.getenv("XDG_CACHE_HOME")
+    return (x != null and x != "" ? x : os.home() + "/.cache") + "/spire/disnews"
+}
+
+fn disnews_fetch_url(url) {
+    for argv in [["curl", "-fsSL", "--max-time", "12", "-A", "spire-disnews", url],
+                 ["wget", "-qO-", "-T", "12", "-U", "spire-disnews", url]] {
+        if os.which(argv[0]) != null {
+            let r = os.run([argv], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 15000})
+            if r.status == 0 and r.output != null and r.output != "" {
+                return r.output
+            }
+        }
+    }
+    return null
+}
+
+// the feed's text: cached for an hour, or fetched now
+fn disnews_feed(key, refresh) {
+    let dir = disnews_cache_dir()
+    let file = dir + "/" + key + ".xml"
+    let stamp = dir + "/" + key + ".time"
+    let now = os.time_ms() / 1000
+    let t = read_trimmed(stamp)
+    if not refresh and t != null and now - parse_int(t) < DISNEWS_TTL_S {
+        let cached = os.read_file(file)
+        if cached != null {
+            return cached
+        }
+    }
+    let text = disnews_fetch_url(DISNEWS_DISTROS[key][1])
+    if text == null {
+        // offline: an old copy is better than nothing
+        return os.read_file(file)
+    }
+    os.mkdir(dir)
+    os.write_file(file, text)
+    os.write_file(stamp, str(now))
+    return text
+}
+
+fn xml_unescape(s) {
+    var t = s.trim()
+    if t.starts_with("<![CDATA[") and t.ends_with("]]>") {
+        t = t[9:len(t) - 3]
+    }
+    t = t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+    t = t.replace("&#8217;", "'").replace("&#8216;", "'").replace("&#8220;", "\"").replace("&#8221;", "\"").replace("&#8211;", "-").replace("&#8212;", "-").replace("&#038;", "&")
+    return t.replace("&amp;", "&").trim()
+}
+
+// the text of the first <tag>…</tag> in s (tag may carry attributes)
+fn xml_tag(s, tag) {
+    var at = 0
+    while true {
+        let i = s.index_of("<" + tag, at)
+        if i < 0 {
+            return null
+        }
+        let after = i + len(tag) + 1
+        if after < len(s) and (s[after] == ">" or s[after] == " " or s[after] == "/" or s[after] == "\n" or s[after] == "\t") {
+            let gt = s.index_of(">", after)
+            if gt < 0 {
+                return null
+            }
+            if s[gt - 1] == "/" {
+                return ""
+            }
+            let end = s.index_of("</" + tag + ">", gt)
+            return end < 0 ? null : xml_unescape(s[gt + 1:end])
+        }
+        at = after
+    }
+}
+
+// an Atom <link href="…"/>, preferring rel="alternate"
+fn xml_link_href(s) {
+    var at = 0
+    var first = null
+    while true {
+        let i = s.index_of("<link", at)
+        if i < 0 {
+            return first
+        }
+        let gt = s.index_of(">", i)
+        if gt < 0 {
+            return first
+        }
+        let tag = s[i:gt]
+        let h = tag.index_of("href=\"")
+        if h >= 0 {
+            let e = tag.index_of("\"", h + 6)
+            let href = xml_unescape(tag[h + 6:e])
+            if tag.index_of("rel=") < 0 or tag.index_of("rel=\"alternate\"") >= 0 {
+                return href
+            }
+            first = first ?? href
+        }
+        at = gt
+    }
+}
+
+// the feed's items: [{title, link, date}], RSS, RDF or Atom
+fn disnews_parse(text) {
+    var items = []
+    let s = len(text) > 400000 ? text[:400000] : text
+    let open = s.index_of("<entry") >= 0 and s.index_of("<item") < 0 ? "entry" : "item"
+    var at = 0
+    while true {
+        var i = s.index_of("<" + open, at)
+        while i >= 0 and not (s[i + len(open) + 1] == ">" or s[i + len(open) + 1] == " " or s[i + len(open) + 1] == "\n") {
+            i = s.index_of("<" + open, i + 1)
+        }
+        if i < 0 {
+            break
+        }
+        let end = s.index_of("</" + open + ">", i)
+        if end < 0 {
+            break
+        }
+        let body = s[i:end]
+        var link = xml_tag(body, "link")
+        if link == null or link == "" {
+            link = xml_link_href(body)
+        }
+        let date = xml_tag(body, "pubDate") ?? xml_tag(body, "dc:date") ?? xml_tag(body, "updated") ?? xml_tag(body, "published") ?? ""
+        items.push({title: xml_tag(body, "title") ?? "(untitled)", link: link ?? "", date: disnews_date(date)})
+        at = end
+    }
+    return items
+}
+
+const DISNEWS_MONTHS = {Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06", Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12"}
+
+// "Tue, 09 Dec 2026 12:00:00 +0000" or "2026-12-09T12:00:00Z" -> "2026-12-09"
+fn disnews_date(d) {
+    let t = d.trim()
+    if len(t) >= 10 and t[4] == "-" and t[7] == "-" {
+        return t[:10]
+    }
+    var w = []
+    for x in t.replace(",", " ").split(" ") {
+        if x != "" {
+            w.push(x)
+        }
+    }
+    for i in 0..len(w) {
+        if w[i] in DISNEWS_MONTHS and i > 0 and i + 1 < len(w) {
+            let day = w[i - 1]
+            return w[i + 1] + "-" + DISNEWS_MONTHS[w[i]] + "-" + (len(day) == 1 ? "0" + day : day)
+        }
+    }
+    return t
+}
+
+fn disnews_usage() {
+    outl("Usage: disnews [-n N] [-d DISTRO] [-o N] [-r] [--only] [-l]")
+    outl("  News for your distro, newest first, from its official feed.")
+    outl("  -n N        show N items (default 10)")
+    outl("  -d DISTRO   another distro's news (see -l)")
+    outl("  -o N        open item N in your browser")
+    outl("  -r          fetch again now (feeds are kept for an hour)")
+    outl("  --only      leave out the parent distro (Arch for EndeavourOS and the like)")
+    outl("  -l          list the supported distros")
+    return 0
+}
+
+fn builtin_disnews(argv) {
+    var count = 10
+    var key = null
+    var open_n = -1
+    var refresh = false
+    var only = false
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        let next = i + 1 < len(argv) ? argv[i + 1] : null
+        if a == "-h" or a == "--help" {
+            return disnews_usage()
+        } elif a == "-l" or a == "--list" {
+            let here = disnews_detect()
+            for k in keys(DISNEWS_DISTROS).sort() {
+                let d = DISNEWS_DISTROS[k]
+                let mark = k == here ? zplug_c("1;32", " (this system)") : ""
+                outl(zplug_c("1", k) + "  " + d[0] + (d[2] != null ? zplug_c("2", " + " + DISNEWS_DISTROS[d[2]][0]) : "") + mark)
+            }
+            return 0
+        } elif (a == "-n" or a == "--count") and next != null {
+            count = num_arg("disnews", next) ?? 10
+            i += 1
+        } elif (a == "-d" or a == "--distro") and next != null {
+            key = disnews_key(next)
+            if key == null {
+                err("disnews: ${next} isn't supported (disnews -l lists them)")
+                return 2
+            }
+            i += 1
+        } elif (a == "-o" or a == "--open") and next != null {
+            open_n = num_arg("disnews", next) ?? -1
+            i += 1
+        } elif a == "-r" or a == "--refresh" {
+            refresh = true
+        } elif a == "--only" {
+            only = true
+        } else {
+            err("disnews: ${a}: unknown option (disnews -h)")
+            return 2
+        }
+        i += 1
+    }
+    if key == null {
+        key = disnews_detect()
+    }
+    if key == null {
+        let r = os_release()
+        err("disnews: ${r["PRETTY_NAME"] ?? r["ID"] ?? "this system"} isn't supported yet; disnews -d DISTRO shows another distro's news (disnews -l)")
+        return 1
+    }
+    var keys_shown = [key]
+    let parent = DISNEWS_DISTROS[key][2]
+    if parent != null and not only and open_n < 0 {
+        keys_shown.push(parent)
+    }
+    var all = []
+    var status = 0
+    for k in keys_shown {
+        let text = disnews_feed(k, refresh)
+        if text == null {
+            err("disnews: couldn't fetch ${DISNEWS_DISTROS[k][0]} news (needs curl or wget, and the network)")
+            status = 1
+            continue
+        }
+        let items = disnews_parse(text)
+        all.push([k, items])
+    }
+    if open_n >= 0 {
+        if len(all) == 0 {
+            return 1
+        }
+        let items = all[0][1]
+        if open_n < 1 or open_n > len(items) or items[open_n - 1].link == "" {
+            err("disnews: there's no item ${open_n}")
+            return 2
+        }
+        let link = items[open_n - 1].link
+        for tool in ["xdg-open", "open"] {
+            if os.which(tool) != null {
+                os.run([[tool, link]], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 5000})
+                return 0
+            }
+        }
+        outl(link)
+        return 0
+    }
+    for pair in all {
+        let d = DISNEWS_DISTROS[pair[0]]
+        outl(zplug_c("1;36", ":: " + d[0] + " news"))
+        if len(pair[1]) == 0 {
+            outl("   nothing in the feed right now")
+        }
+        var n = 0
+        for it in pair[1] {
+            if n >= count {
+                break
+            }
+            n += 1
+            outl(zplug_c("1", (n < 10 ? " " : "") + str(n)) + " " + zplug_c("2", it.date) + "  " + it.title)
+            if it.link != "" {
+                outl("     " + zplug_c("4;34", it.link))
+            }
+        }
+    }
+    return status
+}

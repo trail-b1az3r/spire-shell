@@ -2,7 +2,40 @@
 // history, universal variables, function tools and the hooks fish calls.
 
 var PRIVATE = false      // fish --private: history isn't saved
-var LOGIN = false        // started as a login shell (-l)
+var LOGIN = false        // started as a login shell (-l, or as "-spire")
+
+// A login shell takes the environment /etc/profile and ~/.profile set up
+// (PATH, XDG_* and /etc/profile.d), run by sh as a login shell would,
+// since they are sh scripts. SPIRE_NO_PROFILE=1 skips it.
+fn login_profile() {
+    if (os.getenv("SPIRE_NO_PROFILE") ?? "") != "" or os.which("sh") == null {
+        return
+    }
+    let script = ". /etc/profile >/dev/null 2>&1; [ -r \"$HOME/.profile\" ] && . \"$HOME/.profile\" >/dev/null 2>&1; env -0"
+    var r = null
+    try {
+        r = os.run([["sh", "-c", script]], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 5000})
+    } catch e {
+        return
+    }
+    if r == null or r.status != 0 or r.output == null {
+        return
+    }
+    for entry in r.output.split("\u{0}") {
+        let eq = entry.index_of("=")
+        if eq <= 0 {
+            continue
+        }
+        let k = entry[:eq]
+        let v = entry[eq + 1:]
+        if k == "SHLVL" or k == "_" or k == "PWD" or k == "OLDPWD" or os.getenv(k) == v {
+            continue
+        }
+        os.setenv(k, v)
+        GLOBALS[k] = k.ends_with("PATH") and v != "" ? [p for p in v.split(":") if p != ""] : [v]
+        EXPORTED[k] = true
+    }
+}
 var DIR_NAV = false      // prevd/nextd/popd move without touching the history
 var IN_NOT_FOUND = false
 var BLOCKED = false      // `block`: events wait until `block -e`

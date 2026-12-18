@@ -1605,6 +1605,7 @@ const BUILTINS = {
     "suspend": builtin_suspend,
     "fish_opt": builtin_fish_opt,
     "spire-history": builtin_spire_history,
+    "disnews": builtin_disnews,
     "spit": builtin_spit,
     "spire-colors": builtin_spire_colors,
     "spire-colors-apply": builtin_spire_colors_apply,

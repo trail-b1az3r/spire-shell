@@ -121,6 +121,31 @@ whether the directory exists.
 | `spire-history --stats` | entry count and most used commands |
 | `spire-history --path` | where the history file is |
 
+## disnews: news for your distro
+
+`disnews` shows the newest posts from your distro's official news feed. It
+reads `/etc/os-release` to find the distro, and it notices Omarchy (its
+`~/.local/share/omarchy` folder) and BlackArch (the `[blackarch]` repo in
+`/etc/pacman.conf`), which keep Arch's ID. Distros built on another one also
+get their parent's news: EndeavourOS, Omarchy, BlackArch, CachyOS and Garuda
+show Arch's, Linux Mint shows Ubuntu's and Kali shows Debian's.
+
+Supported: Arch, EndeavourOS, Omarchy, BlackArch, CachyOS, Garuda, Manjaro,
+Debian, Ubuntu, Linux Mint, Kali, NixOS, Gentoo, Fedora and openSUSE.
+
+```
+disnews              # the newest 10 items
+disnews -n 25        # more
+disnews -d gentoo    # another distro's news
+disnews -o 2         # open item 2 in your browser (xdg-open)
+disnews --only       # leave out the parent distro
+disnews -r           # fetch again now
+disnews -l           # the supported distros
+```
+
+Feeds are fetched with curl (or wget) and kept for an hour in
+`~/.cache/spire/disnews`. When the network is down, the last copy is shown.
+
 ## Colors
 
 `spire -CC` with no preset shows a picker. `spire -CC NAME` (or
