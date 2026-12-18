@@ -246,6 +246,14 @@ fn octal_val(h) {
 // value(s) of $name, then fish [index] if present; returns {vals, next}
 fn read_var(cs, i) {
     var j = i
+    // zsh: $#name is the number of elements (or characters of a scalar)
+    if ZSH_MODE and j + 1 < len(cs) and cs[j] == "#" and is_name_char(cs[j + 1]) and not ("0" <= cs[j + 1] and cs[j + 1] <= "9") {
+        var e = j + 1
+        while e < len(cs) and is_name_char(cs[e]) {
+            e += 1
+        }
+        return {vals: brace_var("#" + join(cs[j + 1:e], "")), next: e}
+    }
     if j < len(cs) and (cs[j] == "?" or cs[j] == "#" or cs[j] == "@" or cs[j] == "*" or cs[j] == "$") {
         let c = cs[j]
         if c == "?" {
@@ -268,6 +276,20 @@ fn read_var(cs, i) {
         }
         return {vals: n <= len(argv) ? [argv[n - 1]] : [], next: j + 1}
     }
+    // zsh: $+name and $+name[key] say whether it is set
+    if ZSH_MODE and j < len(cs) and cs[j] == "+" and j + 1 < len(cs) and is_name_char(cs[j + 1]) {
+        var e = j + 1
+        while e < len(cs) and is_name_char(cs[e]) {
+            e += 1
+        }
+        if e < len(cs) and cs[e] == "[" {
+            let close = zsh_bracket_end(cs, e)
+            if close > e {
+                return {vals: brace_var(join(cs[j:close + 1], "")), next: close + 1}
+            }
+        }
+        return {vals: brace_var(join(cs[j:e], "")), next: e}
+    }
     while j < len(cs) and is_name_char(cs[j]) {
         j += 1
     }
@@ -275,6 +297,13 @@ fn read_var(cs, i) {
         return null
     }
     let name = join(cs[i:j], "")
+    // zsh: $map[key], $arr[2] and $arr[(i)x] read like ${...}
+    if ZSH_MODE and j < len(cs) and cs[j] == "[" and (is_assoc(name) or zsh_special(name) or (j + 1 < len(cs) and cs[j + 1] == "(")) {
+        let close = zsh_bracket_end(cs, j)
+        if close > j {
+            return {vals: brace_var(join(cs[i:close + 1], "")), next: close + 1}
+        }
+    }
     var vals = path_join_bash(name, var_lookup(name) ?? [])
     // fish list index: $list[1], $list[-1], $list[2..3]
     if j < len(cs) and cs[j] == "[" {
@@ -336,6 +365,27 @@ fn read_var(cs, i) {
         }
     }
     return {vals: vals, next: j}
+}
+
+// the ] that closes the [ at cs[k], counting nested brackets and ${...}; -1 if none
+fn zsh_bracket_end(cs, k) {
+    var depth = 0
+    var i = k
+    while i < len(cs) {
+        let c = cs[i]
+        if c == "[" or c == "{" {
+            depth += 1
+        } elif c == "]" or c == "}" {
+            depth -= 1
+            if depth == 0 {
+                return c == "]" ? i : -1
+            }
+        } elif c == " " or c == "\"" {
+            return -1
+        }
+        i += 1
+    }
+    return -1
 }
 
 // ${...}

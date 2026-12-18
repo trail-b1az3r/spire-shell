@@ -166,7 +166,97 @@ fn zsh_match_filter(inner) {
     return out
 }
 
+// zsh's special associative arrays: functions, aliases, commands, widgets,
+// options, parameters. Only when no variable of that name is set.
+const ZSH_SPECIAL = ["functions", "aliases", "commands", "widgets", "options", "parameters", "builtins"]
+
+fn zsh_special(name) {
+    if not ZSH_MODE or not (name in ZSH_SPECIAL) {
+        return false
+    }
+    var i = len(SCOPES) - 1
+    while i >= 0 {
+        if name in SCOPES[i] {
+            return false
+        }
+        i -= 1
+    }
+    return not (name in GLOBALS)
+}
+
+// the value for one key, or null when it's unset
+fn zsh_special_get(name, key) {
+    if name == "functions" {
+        return key in FUNCS ? "spire function " + key : null
+    }
+    if name == "aliases" {
+        return key in ALIASES ? str(ALIASES[key]) : null
+    }
+    if name == "commands" {
+        return os.which(key)
+    }
+    if name == "widgets" {
+        return key in ZSH_WIDGETS ? "user:" + ZSH_WIDGETS[key] : null
+    }
+    if name == "builtins" {
+        return key in BUILTINS ? "defined" : null
+    }
+    if name == "options" {
+        return zsh_opt(key) ? "on" : "off"
+    }
+    if name == "parameters" {
+        return var_lookup(key) == null ? null : (is_assoc(key) ? "association" : "scalar")
+    }
+    return null
+}
+
+// the whole array, flattened as key value key value
+fn zsh_special_all(name) {
+    var ks = []
+    if name == "functions" {
+        ks = keys(FUNCS)
+    } elif name == "aliases" {
+        ks = keys(ALIASES)
+    } elif name == "widgets" {
+        ks = keys(ZSH_WIDGETS)
+    } elif name == "builtins" {
+        ks = keys(BUILTINS)
+    } elif name == "parameters" {
+        ks = keys(GLOBALS)
+    }
+    var out = []
+    for k in ks.sort() {
+        out.push(k)
+        out.push(zsh_special_get(name, k) ?? "")
+    }
+    return out
+}
+
 fn zsh_brace(inner) {
+    // ${+functions[x]}, ${commands[x]} and the other special arrays
+    let spb = inner.index_of("[")
+    if spb > 0 and inner.ends_with("]") {
+        let plus = inner.starts_with("+")
+        let nm = inner[plus ? 1 : 0:spb]
+        if zsh_special(nm) and inner[spb + 1:spb + 2] != "(" {
+            let raw = inner[spb + 1:-1]
+            if raw == "@" or raw == "*" {
+                let all = zsh_special_all(nm)
+                return plus ? ["1"] : assoc_part(all, 1)
+            }
+            let val = zsh_special_get(nm, join(expand_word(raw, true), " "))
+            if plus {
+                return [val == null ? "0" : "1"]
+            }
+            return val == null ? [] : [val]
+        }
+    }
+    if inner.starts_with("+") and is_plain_name(inner[1:]) and zsh_special(inner[1:]) {
+        return ["1"]
+    }
+    if inner.starts_with("(k)") and zsh_special(inner[3:]) {
+        return assoc_part(zsh_special_all(inner[3:]), 0)
+    }
     if inner.starts_with("+") and is_plain_name(inner[1:]) {
         return [var_lookup(inner[1:]) == null ? "0" : "1"]
     }
@@ -228,6 +318,17 @@ fn zsh_brace(inner) {
     if m != null and (is_plain_name(m.base) or m.base.ends_with("]") or m.base in ["@", "*"]) {
         return zsh_modify(zsh_param(m.base), m.mods)
     }
+    // ${arr[(i)pat]}, (I), (r), (R), with e for an exact match
+    let sb = inner.index_of("[")
+    if sb > 0 and inner.ends_with("]") and is_plain_name(inner[:sb]) and inner[sb + 1:sb + 2] == "(" {
+        let close = inner.index_of(")", sb)
+        if close > sb {
+            let r = zsh_subscript_flags(inner[:sb], inner[sb + 2:close], inner[close + 1:-1])
+            if r != null {
+                return r
+            }
+        }
+    }
     // ${arr[2]} counts from 1 in zsh
     let br = inner.index_of("[")
     if br > 0 and inner.ends_with("]") and is_plain_name(inner[:br]) and not is_assoc(inner[:br]) {
@@ -252,6 +353,56 @@ fn zsh_brace(inner) {
         }
     }
     return null
+}
+
+// zsh subscript flags: (i)/(I) search for an index or key, (r)/(R) for a
+// value; e matches the text exactly instead of as a pattern
+fn zsh_subscript_flags(name, flags, raw) {
+    var kind = ""
+    for f in flags.chars() {
+        if f in ["i", "I", "r", "R"] {
+            kind = f
+        } elif f != "e" {
+            return null
+        }
+    }
+    if kind == "" {
+        return null
+    }
+    let exact = flags.index_of("e") >= 0
+    let pat = join(expand_word(raw, true), " ")
+    let v = var_lookup(name) ?? []
+    var hits = []
+    if is_assoc(name) {
+        // (i)/(I) match keys, (r)/(R) match values; the capitals give all
+        var k = 0
+        while k + 1 < len(v) {
+            let x = kind == "i" or kind == "I" ? v[k] : v[k + 1]
+            if exact ? x == pat : zsh_alt_match(pat, x) {
+                hits.push(kind == "i" or kind == "I" ? v[k] : v[k + 1])
+            }
+            k += 2
+        }
+        if kind == "i" or kind == "r" {
+            return len(hits) > 0 ? [hits[0]] : []
+        }
+        return hits
+    }
+    for i in 0..len(v) {
+        if exact ? v[i] == pat : zsh_alt_match(pat, v[i]) {
+            hits.push(i)
+        }
+    }
+    if kind == "i" {
+        return [str(len(hits) > 0 ? hits[0] + 1 : len(v) + 1)]
+    }
+    if kind == "I" {
+        return [str(len(hits) > 0 ? hits[-1] + 1 : 0)]
+    }
+    if len(hits) == 0 {
+        return []
+    }
+    return [v[kind == "r" ? hits[0] : hits[-1]]]
 }
 
 // (flags) at the start of ${...}: {flags: [{f, arg}], next}
@@ -539,7 +690,8 @@ fn zsh_glob(pat, quals) {
             }
         }
         if ok {
-            out.push(f)
+            // a pattern ending in / keeps the slash, as zsh does
+            out.push(pat.ends_with("/") and not f.ends_with("/") ? f + "/" : f)
         }
     }
     if quals.index_of("om") >= 0 or quals.index_of("Om") >= 0 {
@@ -692,6 +844,18 @@ fn builtin_zstyle(argv) {
         return 0
     }
     let op = argv[1]
+    if op == "-m" {
+        // zstyle -m CONTEXT STYLE PATTERN: does a value match PATTERN?
+        if len(argv) < 5 {
+            return 1
+        }
+        for v in zstyle_lookup(argv[2], argv[3]) ?? [] {
+            if glob_match(argv[4], v) {
+                return 0
+            }
+        }
+        return 1
+    }
     if op == "-d" {
         let pat = len(argv) > 2 ? argv[2] : null
         let style = len(argv) > 3 ? argv[3] : null

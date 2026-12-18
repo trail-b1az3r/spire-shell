@@ -254,6 +254,17 @@ fn parse_command() {
         if w.ends_with("()") and len(w) > 2 and w.index_of("=") < 0 {
             return parse_paren_function(w[:-2])
         }
+        if w.ends_with("(){") and len(w) > 3 and is_plain_name(w[:-3]) {
+            // name(){ body }: the brace stuck to the parentheses
+            advance()
+            BRACE_DEPTH += 1
+            let body = parse_list(["}"])
+            BRACE_DEPTH -= 1
+            if body == null or not expect_w("}") {
+                return null
+            }
+            return {k: "func", name: w[:-3], body: body, args: [], desc: "", events: []}
+        }
         if w == "[[" {
             return parse_cond()
         }
@@ -419,6 +430,9 @@ fn parse_if() {
     if cond == null {
         return null
     }
+    if ZSH_MODE and is_w("{") {
+        return parse_if_brace(cond)
+    }
     skip_seps()
     var bash = false
     if is_w("then") {
@@ -457,6 +471,54 @@ fn parse_if() {
         return null
     }
     return with_redirs(node)
+}
+
+// zsh's short form: if COND { ... } elif COND { ... } else { ... }
+fn parse_brace_body() {
+    if not expect_w("{") {
+        return null
+    }
+    BRACE_DEPTH += 1
+    let body = parse_list(["}"])
+    BRACE_DEPTH -= 1
+    if body == null or not expect_w("}") {
+        return null
+    }
+    return body
+}
+
+fn parse_if_brace(cond) {
+    let body = parse_brace_body()
+    if body == null {
+        return null
+    }
+    var node = {k: "if", cond: cond, body: body, other: null}
+    let back = P.pos
+    skip_seps()
+    if is_w("elif") {
+        advance()
+        let c2 = parse_and_or()
+        if c2 == null {
+            return null
+        }
+        skip_seps()
+        let nested = is_w("{") ? parse_if_brace(c2) : null
+        if nested == null {
+            return fail("expected '{' after elif in zsh's short if")
+        }
+        node.other = {k: "seq", body: [nested]}
+    } elif is_w("else") {
+        advance()
+        skip_seps()
+        let other = parse_brace_body()
+        if other == null {
+            return null
+        }
+        node.other = other
+    } else {
+        P.pos = back
+    }
+    return node
 }
 
 // `elif` chains share the outer `fi`
@@ -547,6 +609,12 @@ fn parse_for() {
         }
         return with_redirs({k: "arith_for", init: parts[0], cond: parts[1], step: parts[2], body: body})
     }
+    // zsh: for a b c in ...: several names take the values in turn
+    var more = []
+    while ZSH_MODE and tok().t == "w" and not (tok().v in ["in", "do", "{"]) and not tok().v.starts_with("(") and is_plain_name(tok().v) {
+        more.push(tok().v)
+        advance()
+    }
     var items = []
     var zsh_list = false
     if tok().t == "w" and tok().v.starts_with("(") and tok().v.ends_with(")") and not tok().v.starts_with("((") {
@@ -567,7 +635,7 @@ fn parse_for() {
     if body == null {
         return null
     }
-    return with_redirs({k: "loop_for", name: name, items: items, body: body})
+    return with_redirs({k: "loop_for", name: name, more: more, items: items, body: body})
 }
 
 fn parse_function() {
@@ -779,6 +847,12 @@ fn parse_case() {
                     after = ";&"
                     break
                 }
+                if is_op("|") {
+                    // zsh's ;| goes on testing the next arms, like ;;&
+                    advance()
+                    after = ";;&"
+                    break
+                }
                 if is_op(";") {
                     advance()
                     if is_op("&") {
@@ -815,7 +889,7 @@ fn parse_cond() {
             advance()
             break
         }
-        if t.t == "op" and t.v == "\n" and len(words) > 0 and (words[-1] in ["&&", "||", "!", "("]) {
+        if t.t == "op" and t.v == "\n" and len(words) > 0 {
             advance() // a line break after && or || goes on, as in bash and zsh
             continue
         }

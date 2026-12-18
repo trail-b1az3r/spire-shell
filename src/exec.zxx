@@ -371,8 +371,13 @@ fn run_for(n) {
         }
     }
     var st = 0
-    for v in vals {
-        var_set(n.name, [v])
+    let names = [n.name] + (n.more ?? [])
+    var i = 0
+    while i < len(vals) {
+        for nm in names {
+            for_assign(nm, i < len(vals) ? vals[i] : "")
+            i += 1
+        }
         st = run_node(n.body)
         if FLAGS.brk {
             FLAGS.brk = false
@@ -384,6 +389,21 @@ fn run_for(n) {
         }
     }
     return set_status(st)
+}
+
+// a for-loop variable; a number names a positional parameter, as in zsh
+fn for_assign(name, v) {
+    if is_digits(name) and name != "0" {
+        var argv = var_lookup("argv") ?? []
+        let k = int(name)
+        while len(argv) < k {
+            argv.push("")
+        }
+        argv[k - 1] = v
+        var_set("argv", argv)
+        return
+    }
+    var_set(name, [v])
 }
 
 fn run_arith_for(n) {

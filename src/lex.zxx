@@ -109,6 +109,13 @@ fn lex(src) {
                     break
                 }
             }
+            if d == "#" and not sq and not dq and depth > 0 and len(w) > 0 and (is_blank(w[-1]) or w[-1] == "\n") {
+                // a comment inside ( ... ), as in a multi-line array
+                while i < n and cs[i] != "\n" {
+                    i += 1
+                }
+                continue
+            }
             if d == "\\" and not sq and i + 1 < n {
                 w = w + d + cs[i + 1]
                 i += 2
@@ -118,7 +125,8 @@ fn lex(src) {
                 sq = not sq
             } elif d == "\"" and not sq {
                 dq = not dq
-            } elif not sq and (d == "(" or (d == "{" and len(w) > 0 and w[-1] == "$")) {
+            } elif not sq and ((d == "(" and (not dq or depth > 0 or (len(w) > 0 and w[-1] == "$"))) or (d == "{" and len(w) > 0 and w[-1] == "$")) {
+                // inside "..." only $( and $(( open a nesting; a bare ( is text
                 depth += 1
                 opens.push(d)
             } elif not sq and (d == ")" or d == "}") and depth > 0 {

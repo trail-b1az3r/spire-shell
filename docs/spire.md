@@ -182,15 +182,21 @@ plugin's functions keep working at the fish prompt.
   `(%)` `(#)` `(@)`, and nesting like `${(j:,:)${(s: :)x}}`.
 - **Modifiers:** `${f:t}` `:h` `:r` `:e` `:u` `:l` `:a` `:A` `:q`, chained
   (`${f:t:r}`), and bare `$f:t`.
-- **Parameters:** `${+var}`, arrays counted from 1 (`$arr[1]`, `${arr[2,3]}`),
-  `$path` tied to `$PATH`, `$fpath`, `typeset -U`.
+- **Parameters:** `${+var}` and `$+var`, `$#arr`, arrays counted from 1
+  (`$arr[1]`, `${arr[2,3]}`), subscript flags `${arr[(i)pat]}` `(I)` `(r)` `(R)`
+  `(e)`, `$path` tied to `$PATH`, `$fpath`, `typeset -U`, and the special arrays
+  `$functions` `$commands` `$aliases` `$widgets` `$options` `$builtins`.
 - **Globs:** `**/*.txt`, qualifiers `*(.)` `*(/)` `*(@)` `*(*)` `*(N)` `*(om)`
-  `*([1])`, and alternation `*.(txt|md)`.
+  `*([1])`, `(#q...)` inside `[[ ]]`, POSIX classes like `[[:alpha:]]`, and
+  alternation `*.(txt|md)`. A pattern ending in `/` keeps the slash.
 - **Syntax:** `for x (a b c) cmd`, `for x (a b) { ... }`, `foreach x (a b) ... end`,
-  `repeat N cmd`, `repeat N do ... done`, `{ cmd }` without a `;`, `function f { }`.
+  `repeat N cmd`, `repeat N do ... done`, `{ cmd }` without a `;`, `function f { }`,
+  `f(){ ... }`, `if cond { } elif cond { } else { }`, `for a b in ...` and
+  `for 1 2 3`, the `;|` case terminator, comments inside multi-line arrays, and
+  `$0` set to the file being sourced.
 - **Builtins:** `setopt`/`unsetopt`, `emulate`, `autoload -Uz` (from `$fpath`),
   `print` (`-n -r -l -N -P -u2`), `whence`/`where`, `zstyle`, `bindkey`, `zle -N`,
-  `add-zsh-hook`, `is-at-least`, `noglob`, `rehash`, `zmodload`, `compinit`,
+  `add-zsh-hook`, `is-at-least`, `unfunction`, `zstyle -m`, `noglob`, `rehash`, `zmodload`, `compinit`,
   `compdef`, `alias -g` and `alias -s`.
 - **Hooks:** `precmd`, `preexec`, `chpwd` and `zshexit` functions, and their
   `*_functions` arrays.

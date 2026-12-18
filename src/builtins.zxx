@@ -444,7 +444,11 @@ fn builtin_source(argv) {
     let zmode = ZSH_MODE
     var st = 0
     if is_zsh_script(argv[1], text) or (zmode and not argv[1].ends_with(".fish") and not argv[1].ends_with(".sh")) {
+        // zsh sets $0 to the file being sourced
+        let saved0 = var_lookup("0")
+        var_set("0", [argv[1]])
         st = zsh_run_text(text, argv[1])
+        var_set("0", saved0 ?? ["spire"])
     } else {
         BASH_SPLIT = is_bash_script(argv[1], text) or (split and not argv[1].ends_with(".fish"))
         BASH_MODE = BASH_SPLIT
@@ -1564,6 +1568,8 @@ const BUILTINS = {
     "alias": builtin_alias,
     "abbr": builtin_abbr,
     "source": builtin_source,
+    ".": builtin_source,
+    "unfunction": builtin_unfunction,
     "read": builtin_read,
     "type": builtin_type,
     "history": builtin_history,
@@ -1719,4 +1725,24 @@ fn builtin_unalias(argv) {
         }
     }
     return st
+}
+
+// zsh: unfunction NAME... removes functions (-m takes patterns)
+fn builtin_unfunction(argv) {
+    var pats = false
+    for a in argv[1:] {
+        if a == "-m" {
+            pats = true
+            continue
+        }
+        if a.starts_with("-") {
+            continue
+        }
+        for k in keys(FUNCS) {
+            if (pats and glob_match(a, k)) or k == a {
+                remove(FUNCS, k)
+            }
+        }
+    }
+    return 0
 }

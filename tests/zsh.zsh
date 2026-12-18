@@ -77,3 +77,22 @@ cat /tmp/spire-zfd-test
 echo closed 2>&-
 sleep 0 &!
 echo disowned
+# subscript flags, special arrays, $#name, $+name
+fp=(/a /b /c)
+echo ${fp[(i)/b]} ${fp[(ie)/zz]} ${fp[(r)/c]} ${fp[(I)/*]}
+(( ${fp[(ie)/zz]} > ${#fp} )) && echo not-in-fp
+echo $#fp $+fp $+nope_var
+hasf(){ :; }
+echo $+functions[hasf] ${+functions[nope_fn]} $+commands[sh]
+# POSIX classes, short if, ;|, for with several names, comments in arrays
+[[ a == [[:alpha:]] ]] && [[ 1 != [[:alpha:]] ]] && echo classes
+case "(" in \() echo paren ;; esac
+if [[ 1 == 1 ]] { echo short-if } else { echo no }
+case ab in a*) echo a ;| *b) echo b ;; esac
+for k v in x 1 y 2; do echo "$k=$v"; done
+arr=(
+  one # first
+  two # it's the second
+)
+echo $#arr
+[[ -n /nonexistent/x.(so|bundle)(#qN) ]] || echo no-module

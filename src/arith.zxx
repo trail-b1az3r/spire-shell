@@ -24,6 +24,16 @@ fn arith_tokens(src) {
             i = j
             continue
         }
+        if c == "$" and i + 2 < len(cs) and cs[i + 1] == "+" and is_name_char(cs[i + 2]) {
+            // zsh $+name: 1 when it is set
+            var j = i + 2
+            while j < len(cs) and is_name_char(cs[j]) {
+                j += 1
+            }
+            toks.push({t: "num", v: var_lookup(join(cs[i + 2:j], "")) == null ? "0" : "1"})
+            i = j
+            continue
+        }
         if is_name_char(c) or c == "$" {
             var j = c == "$" ? i + 1 : i
             let start = j
@@ -593,6 +603,11 @@ fn cond_tokens(words) {
                 out.push(x)
             }
             out.push(")")
+        } elif ZSH_MODE and w.index_of("(#q") > 0 and w.ends_with(")") {
+            // a glob with (#q...) qualifiers: what it matches, or nothing
+            let q = w.index_of("(#q")
+            let pat = join(expand_word(w[:q], true), " ")
+            out.push(join(zsh_glob(pat, w[q + 3:-1]), " "))
         } else {
             out.push(join(expand_word(w, true), " "))
         }
