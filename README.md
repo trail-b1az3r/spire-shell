@@ -119,6 +119,7 @@ To go back to an older version, down to 0.1.10:
 
 ```sh
 spire update -l          # the versions you can install
+spire update -lc         # ...and what changed in each
 spire update -D 0.1.12   # build and install 0.1.12
 spire update             # back to the newest
 ```

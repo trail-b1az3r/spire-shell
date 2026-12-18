@@ -190,11 +190,20 @@ fn install_spire_version(version) {
     return run_external([argv], [])
 }
 
-// lists every VERSION the repository has had (a small, blobless clone in the cache)
-let VERSION_HISTORY = "d=\"$1/spire-repo\"; r=\"$2\"; " +
+// keeps a small, blobless clone of Spire in the cache up to date
+let SPIRE_REPO_SYNC = "d=\"$1/spire-repo\"; r=\"$2\"; " +
     "if [ -d \"$d\" ]; then git -C \"$d\" fetch -q origin '+refs/heads/main:refs/heads/main' || exit 1; " +
-    "else git clone -q --bare --filter=blob:none \"$r\" \"$d\" || exit 1; fi; " +
+    "else git clone -q --bare --filter=blob:none \"$r\" \"$d\" || exit 1; fi; "
+
+// every VERSION the repository has had, oldest first
+let VERSION_HISTORY = SPIRE_REPO_SYNC +
     "git -C \"$d\" log -p --reverse --format= main -- VERSION | sed -n 's/^+\\([0-9][0-9.]*\\)$/\\1/p'"
+
+// "hash" / "=version" for each VERSION change, then "---", then
+// "hash<TAB>subject" for every commit on main, oldest first
+let CHANGE_HISTORY = SPIRE_REPO_SYNC +
+    "git -C \"$d\" log -p --reverse --format='commit:%H' main -- VERSION | sed -n 's/^commit://p; s/^+\\([0-9][0-9.]*\\)$/=\\1/p'; " +
+    "echo ---; git -C \"$d\" log --reverse --first-parent --format='%H%x09%s' main"
 
 // versions that `spire-update -D` can install, oldest first
 fn downgrade_versions() {
@@ -214,6 +223,96 @@ fn downgrade_versions() {
         }
     }
     return out
+}
+
+// [[version, [change, ...]], ...] oldest first, from 0.1.10 on; changes
+// after the newest version come last as ["main", [...]]
+fn version_changes() {
+    if os.which("git") == null {
+        return null
+    }
+    os.mkdir(update_cache_dir())
+    let r = os.run([["sh", "-c", CHANGE_HISTORY, "spire-update", update_cache_dir(), SPIRE_REPO]], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 90000})
+    if r.status != 0 or r.output == null {
+        return null
+    }
+    var bump = {}
+    var last = null
+    var commits = false
+    var out = []
+    var acc = []
+    for line in r.output.split("\n") {
+        if not commits {
+            if line == "---" {
+                commits = true
+            } elif line.starts_with("=") {
+                if last != null {
+                    bump[last] = line[1:]
+                }
+            } elif line != "" {
+                last = line
+            }
+            continue
+        }
+        let tab = line.index_of("\t")
+        if tab < 0 {
+            continue
+        }
+        let h = line[:tab]
+        let subj = line[tab + 1:]
+        if not subj.starts_with("chore: bump Spire version") {
+            acc.push(subj)
+        }
+        if h in bump {
+            let v = bump[h]
+            if is_version(v) and not version_newer(DOWNGRADE_MIN, v) {
+                out.push([v, acc])
+            }
+            acc = []
+        }
+    }
+    if len(acc) > 0 {
+        out.push(["main", acc])
+    }
+    return out
+}
+
+fn print_changes(only) {
+    let vs = version_changes()
+    if vs == null {
+        err("spire-update: couldn't read the version history (needs git and GitHub)")
+        return 1
+    }
+    let tty = os.isatty(1)
+    let cur = installed_version()
+    var shown = 0
+    var i = len(vs) - 1
+    // newest first, as a changelog reads
+    while i >= 0 {
+        let v = vs[i][0]
+        let changes = vs[i][1]
+        i -= 1
+        if only != null and v != only {
+            continue
+        }
+        shown += 1
+        var head = v == "main" ? "main (not released yet)" : "Spire ${v}"
+        if v == cur {
+            head = head + " (installed)"
+        }
+        outl(tty ? "\e[1;36m${head}\e[0m" : head)
+        if len(changes) == 0 {
+            outl(tty ? "  \e[90m(no changes besides the version)\e[0m" : "  (no changes besides the version)")
+        }
+        for c in changes {
+            outl(tty ? "  \e[90m•\e[0m ${c}" : "  - ${c}")
+        }
+    }
+    if only != null and shown == 0 {
+        err("spire-update: there's no Spire ${only} (0.1.10 or newer)")
+        return 2
+    }
+    return 0
 }
 
 fn is_version(v) {
@@ -288,6 +387,7 @@ fn builtin_spire_update(argv) {
         outl("  -D, --downgrade VER   install Spire VER (${DOWNGRADE_MIN} or newer), built with")
         outl("                        the Zsharpend it was made with; spire-update comes back")
         outl("  -l, --list            list the versions -D can install")
+        outl("  -lc, --changes [VER]  list the versions and what changed in each")
         outl("Automatic checks: set -U spire_auto_update notify|ask|off")
         outl("`spire update ...` from another shell does the same.")
         return 0
@@ -304,6 +404,13 @@ fn builtin_spire_update(argv) {
     }
     if a.starts_with("-D") and len(a) > 2 {
         return downgrade(a[2:])
+    }
+    if a == "-lc" or a == "-cl" or a == "--changes" or a == "--changelog" {
+        var only = len(argv) > 2 ? argv[2] : null
+        if only != null and only.starts_with("v") {
+            only = only[1:]
+        }
+        return print_changes(only)
     }
     if a == "-l" or a == "--list" {
         let vs = downgrade_versions()

@@ -154,6 +154,7 @@ Feeds are fetched with curl (or wget) and kept for an hour in
 | `spire-update` | install the newest Spire from the main branch |
 | `spire-update --check` | only look for a newer version |
 | `spire-update -l` | list the versions `-D` can install (0.1.10 and newer) |
+| `spire-update -lc [VER]` | list the versions, newest first, with what changed in each (or just VER) |
 | `spire-update -D 0.1.12` | build and install Spire 0.1.12 |
 
 `spire update ...` runs the same thing from another shell. `-D` downloads
