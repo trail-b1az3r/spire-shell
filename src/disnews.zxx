@@ -17,7 +17,8 @@ const DISNEWS_DISTROS = {
     endeavouros: ["EndeavourOS", "https://endeavouros.com/feed/", "arch"],
     frontline: ["Frontline Linux", "https://github.com/trail-b1az3r/distro/releases.atom", "endeavouros"],
     omarchy: ["Omarchy", "https://github.com/basecamp/omarchy/releases.atom", "arch"],
-    blackarch: ["BlackArch", "https://github.com/BlackArch/blackarch/releases.atom", "arch"],
+    // BlackArch publishes no news feed; its repository commits are the closest
+    blackarch: ["BlackArch (repo changes)", "https://github.com/BlackArch/blackarch/commits/master.atom", "arch"],
     cachyos: ["CachyOS", "https://cachyos.org/rss.xml", "arch"],
     garuda: ["Garuda Linux", "https://forum.garudalinux.org/c/announcements/5.rss", "arch"],
     manjaro: ["Manjaro", "https://forum.manjaro.org/c/announcements/11.rss", null],
