@@ -147,6 +147,24 @@ disnews -l           # the supported distros
 Feeds are fetched with curl (or wget) and kept for an hour in
 `~/.cache/spire/disnews`. When the network is down, the last copy is shown.
 
+## Updating and going back
+
+| Command | What it does |
+| --- | --- |
+| `spire-update` | install the newest Spire from the main branch |
+| `spire-update --check` | only look for a newer version |
+| `spire-update -l` | list the versions `-D` can install (0.1.10 and newer) |
+| `spire-update -D 0.1.12` | build and install Spire 0.1.12 |
+
+`spire update ...` runs the same thing from another shell. `-D` downloads
+`tools/spire-downgrade.sh`, which fetches the tagged release, builds the
+Zsharpend that was current when it came out, builds Spire with it and swaps
+it into place (`~/.local/lib/spire-shell` for a per-user install, with sudo
+for `/usr/local`). Versions before 0.2.0 have no native executable, so
+`build/spire.zzz` becomes a small launcher for the bundle; a login shell that
+points at it keeps working. For the AUR package it rebuilds `spire-shell-git`
+at that version with `makepkg -si`; add it to `IgnorePkg` to stay there.
+
 ## Colors
 
 `spire -CC` with no preset shows a picker. `spire -CC NAME` (or

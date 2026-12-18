@@ -58,6 +58,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
       - name: Calculate version
         id: version
         shell: bash
@@ -84,3 +85,17 @@ jobs:
           git add VERSION
           git commit -m "chore: bump Spire version to ${{ steps.version.outputs.version }} [skip ci]"
           git push origin HEAD:main
+      - name: Tag every version from 0.1.10 on
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch -q --tags origin
+          # spire update -D installs these tags; the first commit with each VERSION is the release
+          for h in $(git log --reverse --format=%H -- VERSION); do
+            v="$(git show "$h:VERSION" | tr -d '[:space:]')"
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            [[ "$(printf '%s\n%s\n' "$v" 0.1.10 | sort -V | head -n 1)" == 0.1.10 ]] || continue
+            git rev-parse -q --verify "refs/tags/v$v" >/dev/null && continue
+            git tag "v$v" "$h"
+          done
+          git push -q origin --tags

@@ -146,6 +146,102 @@ fn packaged_install() {
     return spire_home_dir() == "/usr/lib/spire-shell"
 }
 
+let SPIRE_REPO = "https://github.com/trail-b1az3r/spire-shell.git"
+let DOWNGRADE_URL = "https://raw.githubusercontent.com/trail-b1az3r/spire-shell/main/tools/spire-downgrade.sh"
+let DOWNGRADE_MIN = "0.1.10"
+
+// [libdir, bindir] for installing a chosen version over this Spire
+fn install_dirs() {
+    let home = spire_home_dir()
+    if home.ends_with("/lib/spire-shell") {
+        return [home, home[:len(home) - len("/lib/spire-shell")] + "/bin"]
+    }
+    // a source checkout or something else: install for this user instead
+    return [os.home() + "/.local/lib/spire-shell", os.home() + "/.local/bin"]
+}
+
+// fetches the newest spire-downgrade.sh (or uses the one installed with Spire)
+fn downgrade_script() {
+    let path = update_cache_dir() + "/spire-downgrade.sh"
+    os.mkdir(update_cache_dir())
+    for argv in [["curl", "-fsSL", "--max-time", "20", "-o", path, DOWNGRADE_URL], ["wget", "-q", "-T", "20", "-O", path, DOWNGRADE_URL]] {
+        if os.which(argv[0]) != null and os.run([argv], {input: "", stderr: "/dev/null"}).status == 0 {
+            return path
+        }
+    }
+    let local = spire_home_dir() + "/tools/spire-downgrade.sh"
+    let st = os.stat(local)
+    return st != null and st.file ? local : null
+}
+
+// installs `version` ("latest" for the newest main) with the Zsharpend of its day
+fn install_spire_version(version) {
+    let script = downgrade_script()
+    if script == null {
+        err("spire-update: couldn't download spire-downgrade.sh from GitHub")
+        return 1
+    }
+    let dirs = install_dirs()
+    var argv = ["sh", script, version, dirs[0], dirs[1]]
+    let parent = dirs[0][:len(dirs[0]) - len("/spire-shell")]
+    if dirs[0] != "/usr/lib/spire-shell" and not os.is_root() and os.run([["test", "-w", parent]], {}).status != 0 {
+        argv = ["sudo"] + argv
+    }
+    return run_external([argv], [])
+}
+
+// versions that `spire-update -D` can install, oldest first
+fn downgrade_versions() {
+    if os.which("git") == null {
+        return null
+    }
+    let r = os.run([["git", "ls-remote", "--tags", SPIRE_REPO]], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 20000})
+    if r.status != 0 or r.output == null {
+        return null
+    }
+    var out = []
+    for line in r.output.split("\n") {
+        if not line.contains("refs/tags/v") or line.ends_with("^{}") {
+            continue
+        }
+        let v = line.split("refs/tags/v")[1].trim()
+        if is_version(v) and not version_newer(DOWNGRADE_MIN, v) {
+            out.push(v)
+        }
+    }
+    // sort by version (insertion sort; the list is short)
+    var i = 1
+    while i < len(out) {
+        var j = i
+        while j > 0 and version_newer(out[j - 1], out[j]) {
+            let t = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = t
+            j -= 1
+        }
+        i += 1
+    }
+    return out
+}
+
+fn is_version(v) {
+    let p = v.split(".")
+    if len(p) != 3 {
+        return false
+    }
+    for x in p {
+        if x == "" {
+            return false
+        }
+        for c in x.chars() {
+            if c < "0" or c > "9" {
+                return false
+            }
+        }
+    }
+    return true
+}
+
 fn run_update() {
     if packaged_install() {
         let helper = os.which("yay") != null ? "yay" : (os.which("paru") != null ? "paru" : null)
@@ -156,9 +252,8 @@ fn run_update() {
         outl("This Spire came from the AUR package spire-shell-git, so ${helper} updates it.")
         return run_external([[helper, "-S", "--needed", "spire-shell-git"]], [])
     }
-    if os.which("spire-upgrade") == null {
-        err("spire-update: spire-upgrade isn't installed; run sudo ./build-spire.sh --install from a spire-shell checkout")
-        return 127
+    if spire_home_dir() != "/usr/local/lib/spire-shell" or os.which("spire-upgrade") == null {
+        return install_spire_version("latest")
     }
     let argv = os.is_root() ? ["spire-upgrade"] : ["sudo", "spire-upgrade"]
     let st = run_external([argv], [])
@@ -168,17 +263,73 @@ fn run_update() {
     return st
 }
 
-// spire-update [--check]
+fn downgrade(v) {
+    if v.starts_with("v") {
+        v = v[1:]
+    }
+    if not is_version(v) {
+        err("spire-update: \"${v}\" isn't a version like ${DOWNGRADE_MIN}")
+        return 2
+    }
+    if version_newer(DOWNGRADE_MIN, v) {
+        err("spire-update: Spire goes back to ${DOWNGRADE_MIN} at the oldest")
+        return 2
+    }
+    let cur = installed_version()
+    if cur != null and cur == v {
+        outl("Reinstalling Spire ${v}.")
+    } elif cur != null and version_newer(v, cur) {
+        outl("Spire ${v} is newer than this one (${cur}); installing it.")
+    } else {
+        outl("Going back to Spire ${v}" + (cur != null ? " (you have ${cur})." : "."))
+    }
+    return install_spire_version(v)
+}
+
+// spire-update [--check] [-D VERSION] [-l]
 fn builtin_spire_update(argv) {
-    let check = len(argv) > 1 and (argv[1] == "--check" or argv[1] == "-c")
-    if len(argv) > 1 and (argv[1] == "-h" or argv[1] == "--help") {
-        outl("Usage: spire-update [--check]")
-        outl("  Installs the newest Spire from the main branch (asks for sudo).")
-        outl("  --check   only look for a newer version")
+    let a = len(argv) > 1 ? argv[1] : ""
+    if a == "-h" or a == "--help" {
+        outl("Usage: spire-update [--check | -D VERSION | -l]")
+        outl("  Installs the newest Spire from the main branch.")
+        outl("  -c, --check           only look for a newer version")
+        outl("  -D, --downgrade VER   install Spire VER (${DOWNGRADE_MIN} or newer), built with")
+        outl("                        the Zsharpend it was made with; spire-update comes back")
+        outl("  -l, --list            list the versions -D can install")
         outl("Automatic checks: set -U spire_auto_update notify|ask|off")
+        outl("`spire update ...` from another shell does the same.")
         return 0
     }
-    if not check {
+    if a == "-D" or a == "--downgrade" {
+        if len(argv) < 3 {
+            err("spire-update: -D needs a version, like spire-update -D ${DOWNGRADE_MIN}")
+            return 2
+        }
+        return downgrade(argv[2])
+    }
+    if a.starts_with("--downgrade=") {
+        return downgrade(a[len("--downgrade="):])
+    }
+    if a.starts_with("-D") and len(a) > 2 {
+        return downgrade(a[2:])
+    }
+    if a == "-l" or a == "--list" {
+        let vs = downgrade_versions()
+        if vs == null {
+            err("spire-update: couldn't list versions (needs git and GitHub)")
+            return 1
+        }
+        let cur = installed_version()
+        for v in vs {
+            outl(v == cur ? "${v}  (installed)" : v)
+        }
+        return 0
+    }
+    if a != "" and a != "-c" and a != "--check" {
+        err("spire-update: unknown option: ${a}")
+        return 2
+    }
+    if a == "" {
         return run_update()
     }
     update_fetch(true)

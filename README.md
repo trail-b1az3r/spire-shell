@@ -111,8 +111,21 @@ sudo spire-upgrade
 ### Updates
 
 Spire looks for a new version once a day, in the background, and tells you
-at startup when one is out. `spire-update` installs it (it runs
-`sudo spire-upgrade`), and `spire-update --check` only looks.
+at startup when one is out. `spire-update` (or `spire update` from another
+shell) installs it, and `spire-update --check` only looks. A system install
+in /usr/local runs `sudo spire-upgrade`; the AUR package defers to yay or paru.
+
+To go back to an older version, down to 0.1.10:
+
+```sh
+spire update -l          # the versions you can install
+spire update -D 0.1.12   # build and install 0.1.12
+spire update             # back to the newest
+```
+
+`-D` builds that version with the Zsharpend (Whetstone) it was made with, so
+it needs git and cargo. The AUR package is rebuilt at that version with
+makepkg (`SPIRE_VERSION=0.1.12 makepkg -si` does the same by hand).
 
 ```fish
 set -U spire_auto_update notify   # say when an update is out (default)
