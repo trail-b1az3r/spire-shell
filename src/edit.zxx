@@ -593,13 +593,12 @@ fn read_line_interactive(left, right, animate, init = "", cont = false) {
                 redraw(st)
                 continue
             }
-            st.cur = len(st.buf)
-            redraw(st, true)
-            os.write("\e[90m^C\e[0m\r\n")
+            // clear the line where it is: no ^C and no new line
             st.buf = ""
             st.cur = 0
-            st.row = 0
             st.hist = 0
+            st.menu = null
+            st.sel = -1
         } elif k == ctrl("d") {
             if st.buf == "" {
                 raw_mode(false)
