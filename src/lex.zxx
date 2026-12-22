@@ -3,7 +3,8 @@
 // Words keep their quotes and $(...) as written; expansion happens when a
 // command runs. Tokens are maps: {t: "w", v: raw} or {t: "op", v: "|"}.
 
-const OPS = ["2>&1", "2>>", "&>>", "<<<", "<<-", "<<", ">&2", "&&", "||", "|&", ">>", "2>", "&>", ";", "|", "&", ">", "<", "\n"]
+// "&&&&" runs a command detached: it outlives the terminal, ssh and this shell
+const OPS = ["&&&&", "2>&1", "2>>", "&>>", "<<<", "<<-", "<<", ">&2", "&&", "||", "|&", ">>", "2>", "&>", ";", "|", "&", ">", "<", "\n"]
 
 fn is_blank(c) {
     return c == " " or c == "\t" or c == "\r"
