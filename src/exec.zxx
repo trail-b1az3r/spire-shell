@@ -357,6 +357,9 @@ fn run_subshell(body) {
 }
 
 fn run_stmt(s) {
+    if s.detach ?? false {
+        return run_detached(s)
+    }
     if s.bg ?? false {
         return run_background(s)
     }
@@ -1041,6 +1044,65 @@ fn run_background(s) {
         return 0
     }
     return run_node(s) // builtins and blocks run in the foreground
+}
+
+// cmd &&&&: runs cmd in a new session with SIGHUP ignored and no terminal,
+// so it keeps going after the terminal closes, ssh disconnects or this
+// shell exits, until it ends or the machine restarts. Its output goes to
+// nohup.out here (or ~/nohup.out when this directory isn't writable).
+// A simple external command runs as itself; anything else (pipelines,
+// builtins, blocks) runs in a fresh `spire -c`, which doesn't see this
+// shell's functions or unexported variables.
+const DETACH_SH = "log=nohup.out; { : >>\"$log\"; } 2>/dev/null || log=\"$HOME/nohup.out\"; trap '' HUP; echo \"$$ $log\"; exec \"$@\" </dev/null >>\"$log\" 2>&1"
+
+fn spire_self() {
+    let vf = os.getenv("SPIRE_VERSION_FILE")
+    if vf != null and vf.ends_with("/VERSION") {
+        let launcher = vf[:len(vf) - len("/VERSION")] + "/spire"
+        if os.stat(launcher) != null {
+            return launcher
+        }
+    }
+    return os.which("spire") ?? "spire"
+}
+
+fn run_detached(s) {
+    var a = []
+    if s.k == "cmd" and is_external_stage(s) and len(s.redirs ?? []) == 0 {
+        for w in s.words {
+            for x in expand_word(w) {
+                a.push(x)
+            }
+        }
+    }
+    if len(a) == 0 or (a[0].index_of("/") < 0 and os.which(a[0]) == null) {
+        if s.src == null {
+            err("&&&&: can't run this command detached")
+            return 1
+        }
+        a = [spire_self(), "-c", s.src]
+    }
+    // setsid -f starts it in a new session and returns at once; without
+    // setsid (macOS) a sh puts it in the background instead
+    var argv = os.which("setsid") != null ? ["setsid", "-f"] : ["sh", "-c", "\"$@\" &", "spire-detach"]
+    for x in ["sh", "-c", DETACH_SH, "spire-detach"] {
+        argv.push(x)
+    }
+    for x in a {
+        argv.push(x)
+    }
+    let r = os.run([argv], {capture: true})
+    let parts = r.output.trim().split(" ")
+    if len(parts) < 2 {
+        err("&&&&: couldn't start ${a[0]}")
+        return 1
+    }
+    let pid = parts[0]
+    if INTERACTIVE {
+        os.ewrite("[detached] ${pid}  output: ${join(parts[1:], " ")}\n")
+    }
+    var_set("last_pid", [pid])
+    return 0
 }
 
 fn reap_jobs() {

@@ -24,3 +24,7 @@ echo after-heredoc
 (cd /; echo in-sub $PWD); echo out-unchanged
 v=$(cd /usr; pwd); echo cap=$v
 echo end
+d=$(mktemp -d); cd $d
+echo detached-out &&&&; echo detach-status=$status
+i=0; while [ ! -s nohup.out ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+cat nohup.out; cd /; rm -rf $d

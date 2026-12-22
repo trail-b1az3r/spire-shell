@@ -79,6 +79,7 @@ fn parse_list(stops) {
         if t.t == "w" and t.v in stops {
             break
         }
+        let start = P.pos
         let st = parse_and_or()
         if st == null {
             return null
@@ -86,13 +87,20 @@ fn parse_list(stops) {
         if is_op("&") {
             st.bg = true
             advance()
+        } elif is_op("&&&&") {
+            // cmd &&&&: detached, it keeps running after ssh disconnects
+            st.detach = true
+            let a = P.toks[start].s ?? null
+            let b = P.toks[P.pos - 1].e ?? null
+            st.src = a != null and b != null and P.src != null ? P.src[a:b] : null
+            advance()
         }
         body.push(st)
         if P.err != null or P.incomplete {
             return null
         }
         let after = tok()
-        if after.t == "op" and after.v != "\n" and after.v != ";" and after.v != "&" {
+        if after.t == "op" and after.v != "\n" and after.v != ";" and after.v != "&" and after.v != "&&&&" {
             return fail("unexpected '${after.v}'")
         }
     }

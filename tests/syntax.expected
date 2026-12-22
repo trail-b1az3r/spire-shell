@@ -23,3 +23,5 @@ in-sub /
 out-unchanged
 cap=/usr
 end
+detach-status=0
+detached-out

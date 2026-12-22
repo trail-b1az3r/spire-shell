@@ -902,7 +902,7 @@ fn builtin_help(argv) {
     outl("\e[1;36mspire\e[0m (Zsharpend edition) - a fish/bash-flavored shell written in Zsharpend")
     outl("")
     outl("syntax: if/else if/end or if/then/elif/fi, while/until, for, switch/case, function/end or f() {}")
-    outl("        begin/end, { }, cmd; and cmd; or cmd, not cmd, |, &&, ||, &, > >> < 2> &> 2>&1 <<<")
+    outl("        begin/end, { }, cmd; and cmd; or cmd, not cmd, |, &&, ||, &, &&&& (detached), > >> < 2> &> 2>&1 <<<")
     outl("        \$var \${var:-x} \$list[1] (cmd) \$(cmd) {a,b} * ? [..] ~")
     outl("")
     outl("builtins: " + join(keys(BUILTINS).sort(), " "))
