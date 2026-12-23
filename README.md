@@ -134,3 +134,7 @@ set -U spire_auto_update notify   # say when an update is out (default)
 set -U spire_auto_update ask      # offer to install it at startup
 set -U spire_auto_update off      # never check
 ```
+
+To stop the update notices without changing that, run
+`spire-update --warning SHUT_UP` (in capitals, exactly). It sticks across
+restarts; `spire-update --warning ON` brings them back.

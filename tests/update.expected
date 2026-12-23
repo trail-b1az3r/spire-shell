@@ -1,0 +1,17 @@
+Update notices are on (spire-update --warning SHUT_UP turns them off).
+spire: spire-update: --warning takes SHUT_UP (in capitals) or ON, not "shut_up"
+status 2
+spire: spire-update: --warning takes SHUT_UP (in capitals) or ON, not "Shut_Up"
+status 2
+Update notices are off. spire-update --warning ON brings them back.
+status 0
+var: SHUT_UP
+SETUVAR spire_update_warning:SHUT_UP
+Update notices are off (spire-update --warning ON brings them back).
+Update notices are on again.
+status 0
+var gone
+1
+Update notices are on (spire-update --warning SHUT_UP turns them off).
+Update notices are off. spire-update --warning ON brings them back.
+Update notices are on again.

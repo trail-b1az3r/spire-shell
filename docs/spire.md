@@ -156,6 +156,8 @@ Feeds are fetched with curl (or wget) and kept for an hour in
 | `spire-update -l` | list the versions `-D` can install (0.1.10 and newer) |
 | `spire-update -lc [VER]` | list the versions, newest first, with what changed in each (or just VER) |
 | `spire-update -D 0.1.12` | build and install Spire 0.1.12 |
+| `spire-update --warning SHUT_UP` | stop the update notices at startup (capitals only; kept in `spire_update_warning`) |
+| `spire-update --warning ON` | bring the update notices back (`--warning` alone says which is set) |
 
 `spire update ...` runs the same thing from another shell. `-D` downloads
 `tools/spire-downgrade.sh`, which fetches the tagged release, builds the

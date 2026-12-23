@@ -11,6 +11,11 @@
 //
 // SPIRE_AUTO_UPDATE in the environment does the same. `spire-update`
 // installs the newest version now, `spire-update --check` only looks.
+//
+//   spire-update --warning SHUT_UP   no more update notices (capitals only)
+//   spire-update --warning ON        bring them back
+//
+// SHUT_UP is kept as the universal variable spire_update_warning.
 
 let UPDATE_URL = "https://raw.githubusercontent.com/trail-b1az3r/spire-shell/main/VERSION"
 let UPDATE_EVERY_S = 86400
@@ -124,10 +129,46 @@ fn update_due() {
     return now - parse_int(c) >= UPDATE_EVERY_S
 }
 
+let WARNING_VAR = "spire_update_warning"
+let WARNING_OFF = "SHUT_UP"
+
+// true after `spire-update --warning SHUT_UP`
+fn update_warnings_silenced() {
+    let v = var_lookup(WARNING_VAR)
+    return v != null and len(v) > 0 and v[0] == WARNING_OFF
+}
+
+// spire-update --warning [SHUT_UP | ON]
+fn update_warning(arg) {
+    if arg == null {
+        outl(update_warnings_silenced() ? "Update notices are off (spire-update --warning ON brings them back)." : "Update notices are on (spire-update --warning SHUT_UP turns them off).")
+        return 0
+    }
+    // spire -N never read the universal variables; read them now so that
+    // saving keeps the others
+    if NO_CONFIG and (arg == WARNING_OFF or arg.lower() == "on") {
+        load_universal()
+    }
+    if arg == WARNING_OFF {
+        var_set(WARNING_VAR, [WARNING_OFF], "global")
+        uv_store(WARNING_VAR, false)
+        outl("Update notices are off. spire-update --warning ON brings them back.")
+        return 0
+    }
+    if arg.lower() == "on" {
+        uv_erase(WARNING_VAR)
+        var_erase(WARNING_VAR)
+        outl("Update notices are on again.")
+        return 0
+    }
+    err("spire-update: --warning takes SHUT_UP (in capitals) or ON, not \"${arg}\"")
+    return 2
+}
+
 // run at interactive start, after the greeting
 fn update_check_startup() {
     let mode = auto_update_mode()
-    if mode == "off" {
+    if mode == "off" or update_warnings_silenced() {
         return
     }
     let cur = installed_version()
@@ -384,20 +425,28 @@ fn downgrade(v) {
     return install_spire_version(v)
 }
 
-// spire-update [--check] [-D VERSION] [-l]
+// spire-update [--check] [-D VERSION] [-l] [--warning SHUT_UP|ON]
 fn builtin_spire_update(argv) {
     let a = len(argv) > 1 ? argv[1] : ""
     if a == "-h" or a == "--help" {
-        outl("Usage: spire-update [--check | -D VERSION | -l]")
+        outl("Usage: spire-update [--check | -D VERSION | -l | --warning SHUT_UP|ON]")
         outl("  Installs the newest Spire from the main branch.")
         outl("  -c, --check           only look for a newer version")
         outl("  -D, --downgrade VER   install Spire VER (${DOWNGRADE_MIN} or newer), built with")
         outl("                        the Zsharpend it was made with; spire-update comes back")
         outl("  -l, --list            list the versions -D can install")
         outl("  -lc, --changes [VER]  list the versions and what changed in each")
+        outl("  --warning SHUT_UP     stop the update notices at startup (in capitals)")
+        outl("  --warning ON          bring them back; --warning alone says which is set")
         outl("Automatic checks: set -U spire_auto_update notify|ask|off")
         outl("`spire update ...` from another shell does the same.")
         return 0
+    }
+    if a == "--warning" {
+        return update_warning(len(argv) > 2 ? argv[2] : null)
+    }
+    if a.starts_with("--warning=") {
+        return update_warning(a[len("--warning="):])
     }
     if a == "-D" or a == "--downgrade" {
         if len(argv) < 3 {
