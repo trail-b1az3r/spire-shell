@@ -225,11 +225,11 @@ fn next_key(st) {
         return KEYQ.remove(0)
     }
     loop {
-        let k = os.read_key()
+        let k = read_full_key()
         if k == "\e[200~" {
             var pasted = ""
             loop {
-                let chunk = os.read_key()
+                let chunk = read_full_key()
                 if chunk == "" {
                     break
                 }

@@ -27,7 +27,12 @@ fn login_profile() {
             continue
         }
         let k = entry[:eq]
-        let v = entry[eq + 1:]
+        var v = entry[eq + 1:]
+        if k == "PATH" {
+            // /etc/profile often sets PATH outright; keep what was already there
+            let new = [p for p in v.split(":") if p != ""]
+            v = join(new + [p for p in path_list() if not (p in new)], ":")
+        }
         if k == "SHLVL" or k == "_" or k == "PWD" or k == "OLDPWD" or os.getenv(k) == v {
             continue
         }
@@ -887,11 +892,10 @@ fn apply_user_paths() {
     if len(up) == 0 and len(LAST_USER_PATHS) == 0 {
         return
     }
-    let cur = (var_get1("PATH") ?? "").split(":")
+    let cur = path_list()
     var rest = [p for p in cur if p != "" and not (p in LAST_USER_PATHS) and not (p in up)]
     LAST_USER_PATHS = up
-    GLOBALS["PATH"] = [join(up + rest, ":")]
-    var_export("PATH")
+    set_path_list(up + rest)
 }
 
 // ---- hooks fish calls ----

@@ -870,7 +870,7 @@ fn builtin_emit(argv) {
 }
 
 fn builtin_fish_add_path(argv) {
-    var path = var_get1("PATH").split(":")
+    var path = path_list()
     var added = 0
     for d in argv[1:] {
         if d.starts_with("-") or not is_dir(d) or d in path {
@@ -879,8 +879,7 @@ fn builtin_fish_add_path(argv) {
         path = [d] + path
         added += 1
     }
-    var_set("PATH", [join(path, ":")])
-    var_export("PATH")
+    set_path_list(path)
     return added > 0 ? 0 : 1
 }
 

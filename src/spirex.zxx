@@ -624,7 +624,8 @@ var SESSION_PATHS = []
 
 fn path_list() {
     var out_list = []
-    for v in var_lookup("PATH") ?? [] {
+    // the global one: a function's local PATH must not replace it
+    for v in GLOBALS["PATH"] ?? [] {
         for p in v.split(":") {
             if p != "" {
                 out_list.push(p)
@@ -644,7 +645,8 @@ fn set_path_list(l) {
         }
     }
     GLOBALS["PATH"] = out_list
-    var_export("PATH")
+    EXPORTED["PATH"] = true
+    os.setenv("PATH", join(out_list, ":")) // not var_export: that sees a local PATH first
 }
 
 fn spit_expand(d) {
@@ -656,6 +658,55 @@ fn spit_expand(d) {
         p = os.cwd() + "/" + p
     }
     return normalize_path(p)
+}
+
+const FISH_BASE_PATH = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+
+// The directories fish's setup puts in $PATH: its config.fish, conf.d and
+// fish_user_paths, read by fish itself, or by Spire when fish isn't
+// installed. It starts from a plain system PATH, so directories this shell
+// already got from fish are found too. null when there is no fish setup.
+fn fish_paths() {
+    let show = "for p in \$PATH; echo \"SPIRE_PATH=\$p\"; end"
+    let fish = os.which("fish")
+    var cmd = null
+    var found = []
+    if fish != null {
+        cmd = ["env", "PATH=" + join(FISH_BASE_PATH, ":"), fish, "-l", "-c", show]
+    } else {
+        let d = fish_dir()
+        var files = [d + "/conf.d/" + f for f in (os.listdir(d + "/conf.d") ?? []).sort() if f.ends_with(".fish")]
+        files.push(d + "/config.fish")
+        files = [f for f in files if os.stat(f) != null]
+        let uv = read_uv_file(d + "/fish_variables")[0]
+        if "fish_user_paths" in uv {
+            found = uv["fish_user_paths"].vals
+        }
+        if len(files) == 0 {
+            return len(found) > 0 ? found : null
+        }
+        cmd = [spire_self(), "-N", "-c", "set -gx PATH " + join(FISH_BASE_PATH, " ") + "\n" +
+               join(["source " + shell_quote(f) for f in files], "\n") + "\n" + show]
+    }
+    var r = null
+    try {
+        r = os.run([cmd], {capture: true, input: "", stderr: "/dev/null", timeout_ms: 15000})
+    } catch e {
+        r = null
+    }
+    if r == null or r.output == null or r.output.index_of("SPIRE_PATH=") < 0 {
+        return len(found) > 0 ? found : null
+    }
+    for line in r.output.split("\n") {
+        if line.starts_with("SPIRE_PATH=") {
+            for p in line[11:].split(":") {
+                if p.starts_with("/") and not (p in FISH_BASE_PATH) and not (p in found) {
+                    found.push(p)
+                }
+            }
+        }
+    }
+    return found
 }
 
 // global and user paths go in front of $PATH at startup
@@ -749,6 +800,7 @@ fn spit_usage() {
     outl("  spit -U DIR...       add for you (~/.config/spire/paths)")
     outl("  spit -g DIR...       add for every user (/etc/spire/paths, asks sudo)")
     outl("  spit -s DIR...       add for this session only")
+    outl("  spit add_from_fish   add fish's directories for you (-s: this session, -g: everyone)")
     outl("  spit -r [-U|-g] DIR  remove (from \$PATH, and from that file)")
     outl("  spit -a, --append    add at the end instead of the front")
     outl("  spit -l, --list      plain list, one per line")
@@ -763,7 +815,8 @@ fn file_without(path, dirs) {
 
 fn builtin_spit(argv) {
     var mode = "table"
-    var target = "session"
+    var target = null
+    var from_fish = false
     var remove_mode = false
     var append = false
     var dirs = []
@@ -790,9 +843,42 @@ fn builtin_spit(argv) {
             err("spit: ${a}: unknown option (spit -h lists them)")
             return 2
         } else {
-            dirs.push(spit_expand(a))
+            if a in ["add_from_fish", "add-from-fish"] {
+                from_fish = true
+                continue
+            }
+            // DIR:DIR, or "DIR:$PATH" as other shells write it
+            for d in a.split(":") {
+                if d != "" {
+                    dirs.push(spit_expand(d))
+                }
+            }
         }
     }
+    if from_fish and not remove_mode {
+        let found = fish_paths()
+        if found == null {
+            err("spit: add_from_fish: no fish setup found (looked in ${tilde(fish_dir())})")
+            return 1
+        }
+        target = target ?? "user"
+        let saved = target == "user" ? file_lines(spit_user_file()) : target == "global" ? file_lines(SPIT_GLOBAL) : path_list()
+        let here = path_list()
+        var fresh = []
+        for d in found {
+            if os.stat(d) == null {
+                outl("spit: skipped ${tilde(d)}: doesn't exist")
+            } elif not (d in saved and d in here) {
+                fresh.push(d)
+            }
+        }
+        dirs = dirs + fresh
+        if len(dirs) == 0 {
+            outl("spit: fish has no directories that aren't here already")
+            return 0
+        }
+    }
+    target = target ?? "session"
     if len(dirs) == 0 {
         if mode == "list" {
             for p in path_list() {
