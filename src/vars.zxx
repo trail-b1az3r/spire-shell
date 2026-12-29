@@ -124,9 +124,26 @@ fn env_text(name, vals) {
     return join(vals, name.ends_with("PATH") ? ":" : " ")
 }
 
+// $PATH and its kin are lists: "/new:$PATH" stores one entry per directory,
+// so later additions join the list instead of hiding it in one long entry
+fn split_path_vals(name, vals) {
+    if not (name in ["PATH", "MANPATH", "CDPATH"]) or not any([v.index_of(":") >= 0 for v in vals]) {
+        return vals
+    }
+    var o = []
+    for v in vals {
+        for p in v.split(":") {
+            if p != "" or name != "PATH" {
+                o.push(p)
+            }
+        }
+    }
+    return o
+}
+
 fn var_set(name0, vals0, scope = "auto") {
     let name = resolve_ref(name0)
-    var vals = vals0
+    var vals = split_path_vals(name, vals0)
     if name in ATTRS {
         if ATTRS[name].r ?? false {
             err("${name}: readonly variable")

@@ -1,0 +1,33 @@
+/usr/bin:/bin
+3 /m /usr/bin /bin
+/m:/usr/bin:/bin
+4 /m /usr/bin /bin /n
+5 /o /m /usr/bin /bin /n
+6 /p:/o
+6
+3
+HOME/a
+HOME/b
+/usr/bin
+/bin
+HOME/c
+HOME/a
+HOME/b
+/usr/bin
+/bin
+HOME/d
+HOME/c
+HOME/a
+HOME/b
+/usr/bin
+/bin
+still-works
+spit: skipped ~/missing: doesn't exist
+spit: added for you: ~/a ~/b
+/bin
+/usr/bin
+HOME/a
+HOME/b
+spit: fish has no directories that aren't here already
+HOME/a
+HOME/b

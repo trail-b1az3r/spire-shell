@@ -93,12 +93,30 @@ whether the directory exists.
 | `spit` | the table |
 | `spit -U DIR` | add DIR for you (`~/.config/spire/paths`) |
 | `spit -g DIR` | add DIR for everyone (`/etc/spire/paths`, uses sudo) |
+| `spit add_from_fish` | add the directories fish puts in `$PATH` (`config.fish`, `conf.d`, `fish_user_paths`) for you; `-s` for this session, `-g` for everyone |
 | `spit -r [-U\|-g] DIR` | remove DIR |
 | `spit -s DIR` | add DIR for this session only |
 | `spit -a` | add at the end of `$PATH` instead of the front |
 | `spit -l` | plain list, one per line |
 | `spit -j` | JSON lines |
 | `spit -c` | only the missing and repeated entries |
+
+Adding never replaces what is in `$PATH`. `spit DIR:DIR` adds each one, and
+`export PATH=/dir:$PATH`, `PATH=/dir:$PATH` and `set PATH "/dir:$PATH"` keep
+one entry per directory. A login shell adds `/etc/profile`'s directories to
+the ones it was started with.
+
+## Suggestions and completion
+
+The grey text after the cursor comes from the history first. When nothing
+there fits, it is what fish would complete: a command, a subcommand, an option
+or a file, so a command needn't have run before. Right or End takes it; Enter
+runs only what you typed. `set -U fish_autosuggestion_enabled 0` turns it off.
+
+With fish installed, Tab and the suggestions use fish's completions, without
+running your `config.fish`. Without it, Spire uses its own list of subcommands for
+common tools (git, docker, systemctl, apt, cargo, npm and more), the options in
+`CMD --help` on Tab, and `complete` rules.
 
 ## spire-history
 

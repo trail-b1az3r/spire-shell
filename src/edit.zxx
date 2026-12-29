@@ -7,9 +7,47 @@ var CMD_CACHE_PATH = ""
 fn raw_mode(enable) {
     if enable != RAW and os.isatty(0) {
         os.raw(enable)
-        os.write(enable ? "\e[?2004h" : "\e[?2004l")
+        // ?1l: plain arrow keys, which a program cut off with its connection
+        // (vim, less) may have left in application mode
+        os.write(enable ? "\e[?1l\e[?2004h" : "\e[?2004l")
         RAW = enable
     }
+}
+
+var PENDING_KEY = null
+
+fn key_unfinished(k) {
+    if k == "\e" or k == "\eO" or k == "\e[" or k == "\e[[" {
+        return true
+    }
+    return k.starts_with("\e[") and not ("@" <= k[-1] and k[-1] <= "~")
+}
+
+// One whole key. os.read_key gives up on an escape sequence after 30 ms, but
+// a slow connection can deliver "\e[A" in pieces, which would then read as
+// Esc, "[" and "A"; the rest gets half a second to arrive.
+fn read_full_key() {
+    var k = PENDING_KEY
+    PENDING_KEY = null
+    if k == null {
+        k = os.read_key()
+    }
+    while key_unfinished(k) and os.key_waiting(500) {
+        let more = os.read_key()
+        if more == "" {
+            break
+        }
+        if more.starts_with("\e") or (k == "\e" and more != "[" and more != "O") {
+            PENDING_KEY = more // another key after a lone Esc
+            break
+        }
+        k = k + more
+    }
+    // arrows in application mode
+    if k in ["\eOA", "\eOB", "\eOC", "\eOD"] and not (k in BINDS) {
+        return "\e[" + k[2:]
+    }
+    return k
 }
 
 fn ctrl(c) {
@@ -316,6 +354,21 @@ fn strip_ansi(s) {
             i += 1
             continue
         }
+        if cs[i] == "\e" and i + 1 < len(cs) and cs[i + 1] in ["]", "P", "_", "^"] {
+            // a string the terminal doesn't show (a window title, shell
+            // integration marks), up to BEL or ESC \\
+            i += 2
+            while i < len(cs) and cs[i] != "\u{7}" and cs[i] != "\e" {
+                i += 1
+            }
+            i += i < len(cs) and cs[i] == "\e" ? 2 : 1
+            continue
+        }
+        if cs[i] == "\e" and i + 1 < len(cs) {
+            // ESC ( B and the like take a third character
+            i += cs[i + 1] in ["(", ")", "*", "+", "#", "%"] ? 3 : 2
+            continue
+        }
         o = o + cs[i]
         i += 1
     }
@@ -328,6 +381,9 @@ fn animate_prompt(ptail) {
         return
     }
     let plain = strip_ansi(ptail)
+    if os.width(plain) >= os.term_size()[0] {
+        return // it wraps: each frame would start one row further down
+    }
     for shade in [237, 240, 244, 248] {
         if os.key_waiting(0) {
             break
@@ -349,7 +405,8 @@ fn new_state(left, right) {
         tail = left[k + 1:]
     }
     return {buf: "", cur: 0, ptail: tail, head: head, right: right, row: 0,
-            menu: null, sel: -1, comp_start: 0, comp_end: 0, hist: 0, hsaved: "", hprefix: ""}
+            menu: null, sel: -1, comp_start: 0, comp_end: 0, hist: 0, hsaved: "", hprefix: "", hbuf: "",
+            drawn: "", drawn_w: 0, csugg: "", tried: "", fcomp: null, fslow: null}
 }
 
 fn suggestion(st) {
@@ -364,7 +421,58 @@ fn suggestion(st) {
         }
         i -= 1
     }
+    if st.csugg.starts_with(st.buf) and len(st.csugg) > len(st.buf) {
+        return st.csugg[len(st.buf):]
+    }
     return ""
+}
+
+// Nothing in the history fits: suggest the completion fish would (a command,
+// subcommand, option or file). Called once typing pauses. -> true if found
+fn think_suggestion(st) {
+    if st.buf == st.tried or st.buf == "" or st.cur != len(st.buf) or st.menu != null or len(st.buf) > 400 {
+        return false
+    }
+    if st.buf[-1] in [" ", "\t", "\n"] or var_get1("fish_autosuggestion_enabled") == "0" or suggestion(st) != "" {
+        return false
+    }
+    if os.key_waiting(60) {
+        return false
+    }
+    st.tried = st.buf
+    st.csugg = ""
+    COMP_QUICK = true
+    var cands = []
+    try {
+        cands = candidates(st)
+    } catch e {
+        cands = []
+    }
+    COMP_QUICK = false
+    let raw = st.buf[st.comp_start:]
+    if raw == "" or raw.index_of("'") >= 0 or raw.index_of("\"") >= 0 {
+        return false
+    }
+    var best = null
+    for c in cands {
+        let t = c.kind == "var" ? c.text : escape_word(c.text)
+        if t == raw or t == raw + "/" {
+            return false // already complete
+        }
+        if not t.starts_with(raw) or (c.kind == "cmd" and (len(raw) < 2 or t.starts_with("_"))) {
+            continue
+        }
+        // commands: the shortest; files: the first by name; else in order
+        if best == null or (c.kind == "cmd" and (len(t) < len(best) or len(t) == len(best) and t < best)) or
+           (c.kind in ["file", "dir", "exec"] and t < best) {
+            best = t
+        }
+    }
+    if best == null {
+        return false
+    }
+    st.csugg = st.buf[:st.comp_start] + best
+    return true
 }
 
 // Return [visual rows, column] for rendered text, respecting newlines and wraps.
@@ -375,11 +483,12 @@ fn screen_pos(s, W) {
     let lines = plain.split("\n")
     for i in 0..len(lines) {
         let width = os.width(lines[i])
-        row += width / W
-        col = width % W
         if i < len(lines) - 1 {
-            row += 1
-            col = 0
+            // a line that just fills the row wraps no further before its \n
+            row += max(0, width - 1) / W + 1
+        } else {
+            row += width / W
+            col = width % W
         }
     }
     return [row, col]
@@ -388,8 +497,15 @@ fn screen_pos(s, W) {
 fn redraw(st, final = false) {
     let W = max(1, os.term_size()[0])
     var o = "\e[?25l"
-    if st.row > 0 {
-        o = o + "\e[${st.row}A"
+    // st.row is the row the cursor was left on, not the text's last row:
+    // going up any further would erase the output above the prompt
+    var up = st.row
+    if up > 0 and W != st.drawn_w {
+        // the window changed size and the terminal wrapped the line again
+        up = min(up, screen_pos(st.drawn, W)[0])
+    }
+    if up > 0 {
+        o = o + "\e[${up}A"
     }
     let display = st.ptail + highlight(st.buf)
     o = o + "\r" + display.replace("\n", "\r\n")
@@ -408,7 +524,8 @@ fn redraw(st, final = false) {
         o = o + "\e[K\e[${W - rw}G" + st.right + RESET
         rp = true
     }
-    if not rp and end_row == 0 and end_col == 0 and total_text != "" {
+    if not rp and end_row > 0 and end_col == 0 and not total_text.ends_with("\n") {
+        // text that just fills a row leaves the cursor on it: wrap now
         o = o + " \b"
     }
     o = o + "\e[J"
@@ -430,7 +547,9 @@ fn redraw(st, final = false) {
         o = o + "\e[${tcol}C"
     }
     o = o + "\e[?25h"
-    st.row = end_row
+    st.row = trow
+    st.drawn = st.ptail + st.buf[:st.cur]
+    st.drawn_w = W
     os.write(o)
 }
 fn insert(st, text) {
@@ -460,6 +579,12 @@ fn expand_abbr(st) {
 }
 
 fn hist_move(st, dir) {
+    if st.hist != 0 and st.buf != st.hbuf {
+        st.hist = 0 // the recalled line was edited: search from what's there now
+    }
+    if st.hist == 0 and dir < 0 {
+        return // already on the line being typed
+    }
     if st.hist == 0 and dir > 0 {
         st.hsaved = st.buf
         st.hprefix = st.buf
@@ -481,6 +606,7 @@ fn hist_move(st, dir) {
         if h.starts_with(st.hprefix) and h != st.buf {
             st.hist = k
             st.buf = h
+            st.hbuf = h
             st.cur = len(h)
             return
         }
@@ -490,9 +616,15 @@ fn hist_move(st, dir) {
 fn reverse_search(st) {
     var q = ""
     var hit = ""
+    if st.row > 0 {
+        os.write("\e[${st.row}A")
+    }
     loop {
-        os.write("\r\e[J\e[36m(reverse-i-search)\e[0m`" + q + "': " + hit)
-        let k = os.read_key()
+        // one row only, so that "\r" always gets back to its start
+        let room = max(0, os.term_size()[0] - os.width(q) - 24)
+        let shown = hit.replace("\n", " ")
+        os.write("\r\e[J\e[36m(reverse-i-search)\e[0m`" + q + "': " + (len(shown) > room ? shown[:room] : shown))
+        let k = read_full_key()
         if k == "" or k == ctrl("g") or k == ctrl("c") or k == "\e" {
             break
         }
@@ -560,7 +692,8 @@ fn read_line_interactive(left, right, animate, init = "", cont = false) {
         }
         if k.starts_with("\e[200~") and k.ends_with("\e[201~") {
             let pasted = k[6:-6]
-            insert(st, pasted)
+            // terminals paste line breaks as \r
+            insert(st, pasted.replace("\r\n", "\n").replace("\r", "\n"))
         } elif k == "\r" or k == "\n" {
             expand_abbr(st)
             st.cur = len(st.buf)
@@ -574,7 +707,7 @@ fn read_line_interactive(left, right, animate, init = "", cont = false) {
             // a burst of Ctrl-C (key repeat, or presses while a command was
             // being interrupted) counts once; a real key after it is kept
             while len(KEYQ) == 0 and os.key_waiting(0) {
-                let nk = os.read_key()
+                let nk = read_full_key()
                 if nk != ctrl("c") {
                     KEYQ.push(nk)
                     break
@@ -702,6 +835,9 @@ fn read_line_interactive(left, right, animate, init = "", cont = false) {
             continue
         }
         redraw(st)
+        if len(KEYQ) == 0 and think_suggestion(st) {
+            redraw(st)
+        }
     }
 }
 
@@ -735,7 +871,21 @@ fn candidates(st) {
     while b > 0 and st.buf[b - 1] == " " {
         b -= 1
     }
-    let cmd_pos = b == 0 or st.buf[b - 1] in [";", "|", "&", "("]
+    // the words of this command before the cursor; sudo and the like run the
+    // command after them
+    let seg = st.buf[:s]
+    var seg_start = 0
+    for sep in [";", "|", "&", "("] {
+        let k = last_index(seg, sep)
+        if k + 1 > seg_start {
+            seg_start = k + 1
+        }
+    }
+    var words = [w for w in seg[seg_start:].split(" ") if w != ""]
+    while len(words) > 0 and words[0] in COMMAND_PREFIXES {
+        words = words[1:]
+    }
+    let cmd_pos = b == 0 or st.buf[b - 1] in [";", "|", "&", "("] or (len(words) == 0 and not word.starts_with("-"))
     var out = []
     if word.starts_with("$") {
         for n in keys(GLOBALS) {
@@ -756,16 +906,20 @@ fn candidates(st) {
         return out
     }
     // the command's completion rules / options from --help
-    let seg = st.buf[:s]
-    var seg_start = 0
-    for sep in [";", "|", "&", "("] {
-        let k = last_index(seg, sep)
-        if k + 1 > seg_start {
-            seg_start = k + 1
-        }
-    }
-    let words = [w for w in seg[seg_start:].split(" ") if w != ""]
     if len(words) > 0 {
+        load_fish_completion(words[0])
+        if len([r for r in RULES if r.cmd == words[0]]) == 0 {
+            let fc = fish_candidates(st, words, raw, word)
+            if len(fc) > 0 {
+                return fc
+            }
+            if len(words) == 1 and words[0] in SUBCOMMANDS and not word.starts_with("-") {
+                let subs = [{text: x, kind: "arg"} for x in SUBCOMMANDS[words[0]].split(" ") if x.starts_with(word)]
+                if len(subs) > 0 {
+                    return subs
+                }
+            }
+        }
         let rc = rule_candidates(words[0], words, word, st.buf, st.cur)
         if rc != null {
             if rc.nofiles or len(rc.cands) > 0 {

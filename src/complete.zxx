@@ -4,12 +4,117 @@
 
 var RULES = []            // {cmd, short, long, old, args, desc, cond, nofiles, func, words}
 var HELP_CACHE = {}
+var COMP_QUICK = false    // completing for a suggestion: run nothing slow
+
+const COMMAND_PREFIXES = ["sudo", "doas", "time", "nohup", "command", "exec", "and", "or", "not", "!"]
+
+// first arguments, for when fish isn't installed to ask
+const SUBCOMMANDS = {
+    "git": "add am apply archive bisect blame branch checkout cherry-pick clean clone commit config describe diff fetch format-patch gc grep init log merge mv notes pull push rebase reflog remote reset restore revert rm shortlog show stash status submodule switch tag worktree",
+    "docker": "attach build compose container cp create diff events exec export history image images info inspect kill load login logout logs network pause port ps pull push rename restart rm rmi run save search start stats stop system tag top unpause update version volume wait",
+    "podman": "attach build commit container cp create exec export generate history image images info inspect kill load login logout logs machine network pause pod port ps pull push restart rm rmi run save search start stats stop system tag top unpause unshare update version volume wait",
+    "systemctl": "cat daemon-reload disable edit enable get-default is-active is-enabled is-failed isolate kill list-dependencies list-timers list-unit-files list-units mask poweroff reboot reload reset-failed restart set-default show start status stop suspend unmask",
+    "apt": "autoremove clean download full-upgrade install list purge remove search show source update upgrade",
+    "apt-get": "autoclean autoremove build-dep clean dist-upgrade download install purge remove source update upgrade",
+    "dnf": "autoremove check-update clean downgrade group history info install list makecache provides reinstall remove repolist search update upgrade",
+    "brew": "autoremove cleanup config deps doctor info install leaves link list outdated pin reinstall search services tap uninstall unlink untap update upgrade uses",
+    "cargo": "add bench build check clean clippy doc fetch fix fmt init install new publish remove run search test tree uninstall update vendor version",
+    "rustup": "component default doc install override run self show target toolchain uninstall update which",
+    "go": "bug build clean doc env fix fmt generate get install list mod run test tool version vet work",
+    "npm": "audit cache ci config create exec init install link list login logout outdated pack publish run search start test uninstall update version view",
+    "pnpm": "add audit create dlx exec init install link list outdated publish remove run start store test update why",
+    "yarn": "add audit cache config create dlx init install link list outdated publish remove run start test upgrade why",
+    "pip": "cache check config debug download freeze hash index inspect install list search show uninstall wheel",
+    "pip3": "cache check config debug download freeze hash index inspect install list search show uninstall wheel",
+    "kubectl": "annotate api-resources apply attach autoscale config cordon cp create delete describe diff drain edit exec explain expose get kustomize label logs patch port-forward proxy replace rollout run scale set taint top uncordon version wait",
+    "gh": "alias api auth browse codespace config extension gist issue label pr project release repo run search secret ssh-key status variable workflow",
+    "tmux": "attach-session detach-client kill-server kill-session list-sessions list-windows new-session new-window rename-session select-pane source-file split-window switch-client",
+    "flatpak": "config history info install kill list mask override pin ps remotes repair run search uninstall update",
+    "nix": "build develop eval flake fmt profile repl run search shell store upgrade-nix",
+    "spit": "add_from_fish"
+}
+
+// fish's own answer, `complete -C`. -N skips the user's config.fish; the
+// paths that leaves unset are the ones fish's startup file would set.
+const FISH_ASK = join([
+    "set -l d \$__fish_data_dir",
+    "if test -d \"\$d/completions\"",
+    "    set -g fish_complete_path ~/.config/fish/completions /etc/fish/completions ~/.local/share/fish/vendor_completions.d /usr/local/share/fish/vendor_completions.d \$d/vendor_completions.d \$d/completions ~/.local/share/fish/generated_completions ~/.cache/fish/generated_completions",
+    "    set -g fish_function_path ~/.config/fish/functions /etc/fish/functions \$d/vendor_functions.d \$d/functions",
+    "end",
+    "complete -C \$argv[1]"
+], "\n")
+
+fn fish_candidates(st, words, raw, word) {
+    let cmd = words[0]
+    // these are Spire's own, or name things only this shell knows
+    if cmd in ["cd", "pushd", "rmdir", "set", "functions", "spit", "bind", "abbr", "alias"] or cmd.starts_with("spire") or cmd in FUNCS or cmd in ALIASES {
+        return []
+    }
+    for c in ["$", "`", "'", "\"", "\n", "<", ">", "~"] {
+        if raw.index_of(c) >= 0 {
+            return []
+        }
+    }
+    let head = join(words, " ")
+    let dir = last_index(word, "/")
+    // more letters of the word fish was just asked about: narrow that answer
+    let had = st.fcomp
+    var found = null
+    if had != null and had.head == head and had.word != "" and word.starts_with(had.word) and had.dir == dir and
+       had.word.starts_with("--") == word.starts_with("--") and (had.word.index_of("=") >= 0) == (word.index_of("=") >= 0) {
+        found = had.found
+    }
+    if found == null {
+        if os.which("fish") == null or (COMP_QUICK and st.fslow == head) {
+            return []
+        }
+        var r = null
+        try {
+            r = os.run([["fish", "-N", "-c", FISH_ASK, "--", head + " " + raw]],
+                       {capture: true, input: "", stderr: "/dev/null", timeout_ms: COMP_QUICK ? 500 : 3000})
+        } catch e {
+            r = null
+        }
+        if r == null or r.status != 0 {
+            st.fslow = head // too slow to ask again at every key
+            return []
+        }
+        found = []
+        for line in r.output.split("\n") {
+            if line == "" {
+                continue
+            }
+            let tab = line.index_of("\t")
+            let text = tab >= 0 ? line[:tab] : line
+            if text.starts_with(word) {
+                found.push({text: text, desc: tab >= 0 ? line[tab + 1:] : ""})
+            }
+        }
+        st.fcomp = {head: head, word: word, dir: dir, found: found}
+    }
+    var out = []
+    var files = true
+    for f in found {
+        if not f.text.starts_with(word) {
+            continue
+        }
+        let info = f.desc == "" ? os.stat(f.text) : null
+        if info == null {
+            files = false
+        }
+        out.push({text: f.text, desc: f.desc,
+                  kind: info != null ? (info.dir ? "dir" : info.exec ? "exec" : "file") : f.text.starts_with("-") ? "option" : "arg"})
+    }
+    return files ? [] : out // only files: Spire lists those itself
+}
 var COMP_LOADED = {}
 var CMDLINE = {buf: "", cur: 0}
 
 fn builtin_complete(argv) {
     var r = {cmd: [], short: null, long: null, old: null, args: null, desc: "", cond: null, nofiles: false, func: null}
     var erase = false
+    var dash_r = false
     var i = 1
     while i < len(argv) {
         let a = argv[i]
@@ -41,15 +146,28 @@ fn builtin_complete(argv) {
         } elif a == "-f" or a == "--no-files" or a == "-x" or a == "--exclusive" {
             r.nofiles = true
             i += 1
-        } elif a == "-e" or a == "--erase" or a == "-r" {
+        } elif a == "-e" or a == "--erase" {
             erase = true
             i += 1
+        } elif a == "-r" {
+            dash_r = true
+            i += 1
+        } elif len(a) > 2 and a[-1] == "a" and v != null and all([c in ["-", "f", "x", "r", "k", "a"] for c in a.chars()]) {
+            // fish's -xa 'words', -fa 'words'
+            r.nofiles = r.nofiles or a.index_of("x") > 0 or a.index_of("f") > 0
+            r.args = v
+            i += 2
         } elif a.starts_with("-") {
             i += 1 // -k, -r, --wraps ...: accepted
         } else {
             r.cmd.push(a) // bash: complete -W "..." CMD
             i += 1
         }
+    }
+    // bash's complete -r CMD removes; with anything to complete, -r is
+    // fish's --require-parameter
+    if dash_r and r.short == null and r.long == null and r.old == null and r.args == null and r.func == null {
+        erase = true
     }
     if len(r.cmd) == 0 {
         for x in RULES {
@@ -269,6 +387,9 @@ fn help_options(cmd) {
         return HELP_CACHE[cmd]
     }
     var out = []
+    if COMP_QUICK {
+        return out // a suggestion never runs the command being typed
+    }
     let path = os.which(cmd)
     if path != null and os.is_binary(path) and not (cmd in ["reboot", "shutdown", "halt", "poweroff", "kill", "killall", "su", "sudo"]) {
         let r = os.run([[path, "--help"]], {capture: true, stderr_to_stdout: true, input: "", timeout_ms: 1000})

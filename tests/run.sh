@@ -22,5 +22,9 @@ for t in tests/*.sh tests/*.fish tests/*.zsh; do
 done
 [ "$mode" = "--update" ] && exit 0
 if [ "$fail" -eq 0 ]; then sh tests/run-compat.sh || fail=$((fail + 1)); fi
+if [ "$fail" -eq 0 ]; then
+    if command -v python3 >/dev/null 2>&1; then python3 tests/editor.py || fail=$((fail + 1))
+    else echo "skipped tests/editor.py: no python3"; fi
+fi
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
